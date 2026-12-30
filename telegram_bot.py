@@ -5,9 +5,10 @@ import asyncio
 import html
 import logging
 import os
+import secrets
 from datetime import datetime
 from aiogram import Bot, Dispatcher, Router, types, F
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import ChatJoinRequest, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.context import FSMContext
@@ -31,6 +32,8 @@ DB_PATH = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "."), "bot_data.db
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
+        # Дополнительные админы (владелец хранится отдельно)
+        await db.execute("CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY, name TEXT)")
         # Дополнительные боты, добавленные через панель
         await db.execute("""
             CREATE TABLE IF NOT EXISTS bots (
@@ -150,13 +153,17 @@ UPDATES = ["message", "callback_query", "chat_join_request", "my_chat_member"]
 CHAT_UPDATES = ["chat_join_request", "my_chat_member"]
 running = {}  # bot_id -> (Bot, Dispatcher, task)
 
+extra_admins = set()
+
 def is_admin(user_id: int) -> bool:
-    return ADMIN_ID != 0 and user_id == ADMIN_ID
+    return user_id != 0 and (user_id == ADMIN_ID or user_id in extra_admins)
 
 async def load_admin():
     global ADMIN_ID
     if not ADMIN_ID:
         ADMIN_ID = int(await get_setting("admin_id") or "0")
+    extra_admins.clear()
+    extra_admins.update(row[0] for row in await db_fetch("SELECT user_id FROM admins"))
 
 async def claim_admin(user_id: int) -> bool:
     """Закрепляет владельца за первым, кто написал /start главному боту."""
@@ -249,6 +256,7 @@ def main_menu() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
         [InlineKeyboardButton(text="📨 Рассылка", callback_data="mailing")],
+        [InlineKeyboardButton(text="👥 Админы", callback_data="admins")],
     ])
 
 @panel.message(Command("start"))
@@ -257,11 +265,57 @@ async def cmd_start(message: types.Message, state: FSMContext):
     await message.answer("Панель управления", reply_markup=main_menu())
 
 @strangers.message(Command("start"), F.chat.type == "private")
-async def cmd_start_stranger(message: types.Message):
+async def cmd_start_stranger(message: types.Message, command: CommandObject):
+    user = message.from_user
+    code = await get_setting("invite_code")
+    if command.args and code and secrets.compare_digest(command.args.encode(), code.encode()):
+        await set_setting("invite_code", "")  # ссылка одноразовая
+        await db_execute("INSERT OR REPLACE INTO admins (user_id, name) VALUES (?, ?)", (user.id, user.full_name))
+        await load_admin()
+        await message.answer("Теперь вы админ бота.\n\nПанель управления", reply_markup=main_menu())
+        return
     if await claim_admin(message.from_user.id):
         await message.answer("Теперь вы владелец бота.\n\nПанель управления", reply_markup=main_menu())
         return
     await message.answer("Этот бот только для админа.")
+
+# ==================== АДМИНЫ ====================
+async def admins_view():
+    rows = [
+        [InlineKeyboardButton(text=f"❌ {name}", callback_data=f"del_admin:{user_id}")]
+        for user_id, name in await db_fetch("SELECT user_id, name FROM admins")
+    ]
+    text = "Админы управляют ботом наравне с вами." + (" Нажми на имя, чтобы убрать." if rows else "")
+    rows.append([InlineKeyboardButton(text="➕ Добавить аккаунт", callback_data="invite_admin")])
+    rows.append([InlineKeyboardButton(text="◀️ Назад", callback_data="back_main")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+@panel.callback_query(F.data == "admins")
+async def show_admins(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await admins_view()
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+@panel.callback_query(F.data == "invite_admin")
+async def invite_admin(callback: types.CallbackQuery):
+    code = secrets.token_urlsafe(16)
+    await set_setting("invite_code", code)
+    await callback.message.answer(
+        "Открой эту ссылку со второго аккаунта и нажми «Старт». Она сработает один раз:\n"
+        f"https://t.me/{(await bot.me()).username}?start={code}"
+    )
+    await callback.answer()
+
+@panel.callback_query(F.data.startswith("del_admin:"))
+async def del_admin(callback: types.CallbackQuery):
+    await db_execute("DELETE FROM admins WHERE user_id = ?", (int(callback.data.split(":")[1]),))
+    await set_setting("invite_code", "")
+    await load_admin()
+    await callback.answer("Убрано")
+    if is_admin(callback.from_user.id):
+        text, kb = await admins_view()
+        await callback.message.edit_text(text, reply_markup=kb)
 
 # ==================== БОТЫ И ЧАТЫ ====================
 async def bot_names() -> dict:
