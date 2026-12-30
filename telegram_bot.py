@@ -9,7 +9,10 @@ import secrets
 from datetime import datetime
 from aiogram import Bot, Dispatcher, Router, types, F
 from aiogram.filters import Command, CommandObject
-from aiogram.types import ChatJoinRequest, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import (
+    ChatJoinRequest, InlineKeyboardMarkup, InlineKeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove,
+)
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -25,6 +28,8 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID") or "0")
 
 if not BOT_TOKEN:
     raise ValueError("Не задан BOT_TOKEN")
+
+HUMAN_BUTTON = "✅ Я не робот"
 
 # ==================== БАЗА ДАННЫХ ====================
 # На Railway база лежит на подключённом диске и не стирается при обновлениях
@@ -112,11 +117,15 @@ async def db_fetch(query: str, params: tuple = ()):
         async with db.execute(query, params) as cursor:
             return await cursor.fetchall()
 
-async def add_user(bot_id: int, user_id: int, username: str, full_name: str, can_message: int = 0):
+async def add_user(bot_id: int, user_id: int, username: str, full_name: str):
     await db_execute(
-        """INSERT OR REPLACE INTO subscribers (bot_id, user_id, username, full_name, joined_at, can_message)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (bot_id, user_id, username or "", full_name or "", datetime.now().isoformat(), can_message)
+        """INSERT INTO subscribers (bot_id, user_id, username, full_name, joined_at, can_message)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (bot_id, user_id) DO UPDATE SET
+               username = excluded.username,
+               full_name = excluded.full_name,
+               can_message = MAX(can_message, excluded.can_message)""",
+        (bot_id, user_id, username or "", full_name or "", datetime.now().isoformat(), 0)
     )
 
 async def add_chat(bot_id: int, chat_id: int, title: str):
@@ -155,7 +164,7 @@ strangers = Router()
 scheduler = AsyncIOScheduler()
 
 UPDATES = ["message", "callback_query", "chat_join_request", "my_chat_member"]
-CHAT_UPDATES = ["chat_join_request", "my_chat_member"]
+CHAT_UPDATES = ["message", "chat_join_request", "my_chat_member"]
 running = {}  # bot_id -> (Bot, Dispatcher, task)
 
 extra_admins = set()
@@ -193,14 +202,18 @@ async def handle_join_request(request: ChatJoinRequest, bot: Bot):
     user_id = user.id
     user_chat_id = request.user_chat_id
 
-    await add_user(bot.id, user_id, user.username, user.full_name, can_message=0)
+    await add_user(bot.id, user_id, user.username, user.full_name)
 
     # Приветствие
     if await get_setting("welcome_enabled", bot.id) == "1":
         welcome_text = await get_setting("welcome_text", bot.id)
         try:
-            await bot.send_message(user_chat_id, welcome_text)
-            await add_user(bot.id, user_id, user.username, user.full_name, can_message=1)
+            # Пока человек сам не напишет боту, Telegram не даст слать ему рассылки
+            await bot.send_message(user_chat_id, welcome_text, reply_markup=ReplyKeyboardMarkup(
+                keyboard=[[KeyboardButton(text=HUMAN_BUTTON)]],
+                resize_keyboard=True,
+                one_time_keyboard=True,
+            ))
         except Exception as e:
             logging.warning(f"Не удалось отправить приветствие {user_id}: {e}")
 
@@ -224,7 +237,21 @@ async def handle_my_chat_member(event: types.ChatMemberUpdated, bot: Bot):
     elif status in ("left", "kicked", "member"):
         await remove_chat(bot.id, event.chat.id)
 
+async def remember_writer(handler, message: types.Message, data: dict):
+    """Человек написал боту в личку — значит, этот бот может слать ему рассылки."""
+    if message.chat.type == "private":
+        await db_execute(
+            "UPDATE subscribers SET can_message = 1 WHERE bot_id = ? AND user_id = ?",
+            (data["bot"].id, message.from_user.id)
+        )
+    return await handler(message, data)
+
+async def handle_human_button(message: types.Message):
+    await message.answer("Спасибо!", reply_markup=ReplyKeyboardRemove())
+
 def register_chat_handlers(dispatcher: Dispatcher):
+    dispatcher.message.outer_middleware(remember_writer)
+    dispatcher.message.register(handle_human_button, F.chat.type == "private", F.text == HUMAN_BUTTON)
     dispatcher.chat_join_request.register(handle_join_request)
     dispatcher.my_chat_member.register(handle_my_chat_member)
 
@@ -279,6 +306,9 @@ async def cmd_start_stranger(message: types.Message, command: CommandObject):
         return
     if await claim_admin(message.from_user.id):
         await message.answer("Теперь вы владелец бота.\n\nПанель управления", reply_markup=main_menu())
+        return
+    if await db_fetch("SELECT 1 FROM subscribers WHERE bot_id = ? AND user_id = ?", (message.bot.id, user.id)):
+        await message.answer("Спасибо!", reply_markup=ReplyKeyboardRemove())
         return
     await message.answer("Этот бот только для админа.")
 
