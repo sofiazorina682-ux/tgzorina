@@ -83,11 +83,16 @@ async def init_db():
             )
         await db.commit()
 
-async def get_setting(key: str) -> str:
+async def get_setting(key: str, bot_id: int = None) -> str:
+    """С bot_id — настройка этого бота; пока её не меняли, берётся общее значение."""
+    keys = [key] if bot_id is None else [f"{bot_id}:{key}", key]
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cursor:
-            row = await cursor.fetchone()
-            return row[0] if row else ""
+        for name in keys:
+            async with db.execute("SELECT value FROM settings WHERE key = ?", (name,)) as cursor:
+                row = await cursor.fetchone()
+            if row:
+                return row[0]
+    return ""
 
 async def set_setting(key: str, value: str):
     async with aiosqlite.connect(DB_PATH) as db:
@@ -191,8 +196,8 @@ async def handle_join_request(request: ChatJoinRequest, bot: Bot):
     await add_user(bot.id, user_id, user.username, user.full_name, can_message=0)
 
     # Приветствие
-    if await get_setting("welcome_enabled") == "1":
-        welcome_text = await get_setting("welcome_text")
+    if await get_setting("welcome_enabled", bot.id) == "1":
+        welcome_text = await get_setting("welcome_text", bot.id)
         try:
             await bot.send_message(user_chat_id, welcome_text)
             await add_user(bot.id, user_id, user.username, user.full_name, can_message=1)
@@ -200,8 +205,8 @@ async def handle_join_request(request: ChatJoinRequest, bot: Bot):
             logging.warning(f"Не удалось отправить приветствие {user_id}: {e}")
 
     # Автоприём
-    if await get_setting("auto_accept") == "1":
-        delay = int(await get_setting("auto_accept_delay") or "5")
+    if await get_setting("auto_accept", bot.id) == "1":
+        delay = int(await get_setting("auto_accept_delay", bot.id) or "5")
         await asyncio.sleep(delay)
         try:
             await bot.approve_chat_join_request(chat_id, user_id)
@@ -252,10 +257,8 @@ async def stop_bot(bot_id: int):
 
 def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🤖 Боты и чаты", callback_data="bots")],
-        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
+        [InlineKeyboardButton(text="🤖 Боты: чаты, настройки, рассылка", callback_data="bots")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
-        [InlineKeyboardButton(text="📨 Рассылка", callback_data="mailing")],
         [InlineKeyboardButton(text="👥 Админы", callback_data="admins")],
     ])
 
@@ -331,7 +334,7 @@ async def bots_view():
     ]
     rows.append([InlineKeyboardButton(text="➕ Добавить бота", callback_data="add_bot")])
     rows.append([InlineKeyboardButton(text="◀️ Назад", callback_data="back_main")])
-    return "Выбери бота, чтобы управлять его каналами и группами:", InlineKeyboardMarkup(inline_keyboard=rows)
+    return "Выбери бота. У каждого свои каналы, настройки и рассылка:", InlineKeyboardMarkup(inline_keyboard=rows)
 
 async def bot_view(bot_id: int):
     chats = await db_fetch("SELECT chat_id, title FROM chats WHERE bot_id = ? ORDER BY title", (bot_id,))
@@ -344,6 +347,8 @@ async def bot_view(bot_id: int):
         for chat_id, title in chats
     ]
     rows.append([InlineKeyboardButton(text="➕ Добавить канал или группу", callback_data=f"add_chat:{bot_id}")])
+    rows.append([InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"settings:{bot_id}")])
+    rows.append([InlineKeyboardButton(text="📨 Рассылка", callback_data=f"mailing:{bot_id}")])
     if bot_id != bot.id:
         rows.append([InlineKeyboardButton(text="🗑 Удалить бота", callback_data=f"del_bot:{bot_id}")])
     rows.append([InlineKeyboardButton(text="◀️ Назад", callback_data="bots")])
@@ -400,6 +405,7 @@ async def del_bot(callback: types.CallbackQuery):
     await stop_bot(bot_id)
     for table in ("bots", "chats", "subscribers"):
         await db_execute(f"DELETE FROM {table} WHERE bot_id = ?", (bot_id,))
+    await db_execute("DELETE FROM settings WHERE key LIKE ?", (f"{bot_id}:%",))
     await callback.answer("Бот удалён")
     text, kb = await bots_view()
     await callback.message.edit_text(text, reply_markup=kb)
@@ -447,67 +453,85 @@ async def del_chat(callback: types.CallbackQuery):
     await callback.message.edit_text(text, reply_markup=kb)
 
 # ==================== НАСТРОЙКИ, СТАТИСТИКА, РАССЫЛКА ====================
-@panel.callback_query(F.data == "settings")
-async def show_settings(callback: types.CallbackQuery):
-    auto = await get_setting("auto_accept")
-    delay = await get_setting("auto_accept_delay")
-    welcome = await get_setting("welcome_enabled")
-    welcome_text = (await get_setting("welcome_text"))[:80]
+def callback_bot_id(callback: types.CallbackQuery) -> int:
+    return int(callback.data.split(":")[1])
+
+async def settings_view(bot_id: int):
+    auto = await get_setting("auto_accept", bot_id)
+    delay = await get_setting("auto_accept_delay", bot_id)
+    welcome = await get_setting("welcome_enabled", bot_id)
+    welcome_text = await get_setting("welcome_text", bot_id)
+    name = (await bot_names()).get(bot_id, "Бот удалён")
 
     text = (
-        f"<b>Настройки</b>\n\n"
+        f"<b>Настройки {html.escape(name)}</b>\n\n"
         f"Автоприём: {'✅' if auto == '1' else '❌'}\n"
         f"Задержка: {delay} сек\n"
         f"Приветствие: {'✅' if welcome == '1' else '❌'}\n"
-        f"Текст: <i>{html.escape(welcome_text)}...</i>"
+        f"Текст: <i>{html.escape(welcome_text[:80])}{'...' if len(welcome_text) > 80 else ''}</i>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Автоприём", callback_data="toggle_auto")],
-        [InlineKeyboardButton(text="⏱ Задержка", callback_data="set_delay")],
-        [InlineKeyboardButton(text="💬 Приветствие", callback_data="toggle_welcome")],
-        [InlineKeyboardButton(text="✏️ Текст приветствия", callback_data="set_welcome")],
-        [InlineKeyboardButton(text="◀️ Назад", callback_data="back_main")],
+        [InlineKeyboardButton(text="🔄 Автоприём", callback_data=f"toggle_auto:{bot_id}")],
+        [InlineKeyboardButton(text="⏱ Задержка", callback_data=f"set_delay:{bot_id}")],
+        [InlineKeyboardButton(text="💬 Приветствие", callback_data=f"toggle_welcome:{bot_id}")],
+        [InlineKeyboardButton(text="✏️ Текст приветствия", callback_data=f"set_welcome:{bot_id}")],
+        [InlineKeyboardButton(text="◀️ Назад", callback_data=f"bot:{bot_id}")],
     ])
+    return text, kb
+
+@panel.callback_query(F.data.startswith("settings:"))
+async def show_settings(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await settings_view(callback_bot_id(callback))
     await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-
-@panel.callback_query(F.data == "toggle_auto")
-async def toggle_auto(callback: types.CallbackQuery):
-    current = await get_setting("auto_accept")
-    await set_setting("auto_accept", "0" if current == "1" else "1")
-    await callback.answer("Готово")
-    await show_settings(callback)
-
-@panel.callback_query(F.data == "toggle_welcome")
-async def toggle_welcome(callback: types.CallbackQuery):
-    current = await get_setting("welcome_enabled")
-    await set_setting("welcome_enabled", "0" if current == "1" else "1")
-    await callback.answer("Готово")
-    await show_settings(callback)
-
-@panel.callback_query(F.data == "set_delay")
-async def set_delay_start(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.answer("Введи задержку в секундах:")
-    await state.set_state(SettingsStates.waiting_delay)
     await callback.answer()
+
+async def toggle_setting(callback: types.CallbackQuery, key: str):
+    bot_id = callback_bot_id(callback)
+    current = await get_setting(key, bot_id)
+    await set_setting(f"{bot_id}:{key}", "0" if current == "1" else "1")
+    text, kb = await settings_view(bot_id)
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer("Готово")
+
+@panel.callback_query(F.data.startswith("toggle_auto:"))
+async def toggle_auto(callback: types.CallbackQuery):
+    await toggle_setting(callback, "auto_accept")
+
+@panel.callback_query(F.data.startswith("toggle_welcome:"))
+async def toggle_welcome(callback: types.CallbackQuery):
+    await toggle_setting(callback, "welcome_enabled")
+
+async def ask_for_bot(callback: types.CallbackQuery, state: FSMContext, new_state: State, question: str):
+    bot_id = callback_bot_id(callback)
+    await state.set_state(new_state)
+    await state.update_data(bot_id=bot_id)
+    name = (await bot_names()).get(bot_id, "Бот удалён")
+    await callback.message.answer(f"{name}\n{question}")
+    await callback.answer()
+
+@panel.callback_query(F.data.startswith("set_delay:"))
+async def set_delay_start(callback: types.CallbackQuery, state: FSMContext):
+    await ask_for_bot(callback, state, SettingsStates.waiting_delay, "Введи задержку в секундах:")
 
 @panel.message(SettingsStates.waiting_delay)
 async def set_delay_finish(message: types.Message, state: FSMContext):
-    if message.text and message.text.isdigit():
-        await set_setting("auto_accept_delay", message.text)
+    bot_id = (await state.get_data())["bot_id"]
+    if message.text and message.text.isdecimal():
+        await set_setting(f"{bot_id}:auto_accept_delay", message.text)
         await message.answer(f"Задержка: {message.text} сек")
     else:
         await message.answer("Нужно число")
     await state.clear()
 
-@panel.callback_query(F.data == "set_welcome")
+@panel.callback_query(F.data.startswith("set_welcome:"))
 async def set_welcome_start(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.answer("Отправь новый текст приветствия:")
-    await state.set_state(SettingsStates.waiting_welcome_text)
-    await callback.answer()
+    await ask_for_bot(callback, state, SettingsStates.waiting_welcome_text, "Отправь новый текст приветствия:")
 
 @panel.message(SettingsStates.waiting_welcome_text)
 async def set_welcome_finish(message: types.Message, state: FSMContext):
-    await set_setting("welcome_text", message.text or "")
+    bot_id = (await state.get_data())["bot_id"]
+    await set_setting(f"{bot_id}:welcome_text", message.text or "")
     await message.answer("Текст обновлён")
     await state.clear()
 
@@ -521,40 +545,29 @@ async def show_stats(callback: types.CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="◀️ Назад", callback_data="back_main")]])
     await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
-@panel.callback_query(F.data == "mailing")
-async def mailing_menu(callback: types.CallbackQuery):
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📨 Отправить сейчас", callback_data="mail_now")],
-        [InlineKeyboardButton(text="◀️ Назад", callback_data="back_main")],
-    ])
-    await callback.message.edit_text("Рассылка", reply_markup=kb)
-
-@panel.callback_query(F.data == "mail_now")
+@panel.callback_query(F.data.startswith("mailing:"))
 async def mail_now_start(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.answer("Отправь текст рассылки:")
-    await state.set_state(SettingsStates.waiting_mailing_text)
-    await callback.answer()
+    await ask_for_bot(
+        callback, state, SettingsStates.waiting_mailing_text,
+        "Отправь текст рассылки подписчикам этого бота (или /start для отмены):"
+    )
 
 @panel.message(SettingsStates.waiting_mailing_text)
 async def mail_now_send(message: types.Message, state: FSMContext):
+    bot_id = (await state.get_data())["bot_id"]
     await state.clear()
-    targets = {}  # user_id -> боты, через которых ему можно писать
-    for user_id, bot_id in await db_fetch("SELECT user_id, bot_id FROM subscribers WHERE can_message = 1"):
-        targets.setdefault(user_id, []).append(bot_id)
+    sender = get_bot(bot_id)
+    if sender is None:
+        await message.answer("Этот бот сейчас не работает")
+        return
     sent = failed = 0
-    for user_id, bot_ids in targets.items():
-        # Каждый получает одно сообщение, даже если он есть у нескольких ботов
-        for bot_id in bot_ids:
-            sender = get_bot(bot_id)
-            if sender is None:
-                continue
-            try:
-                await sender.send_message(user_id, message.text or "")
-                sent += 1
-                break
-            except Exception:
-                pass
-        else:
+    for (user_id,) in await db_fetch(
+        "SELECT user_id FROM subscribers WHERE bot_id = ? AND can_message = 1", (bot_id,)
+    ):
+        try:
+            await sender.send_message(user_id, message.text or "")
+            sent += 1
+        except Exception:
             failed += 1
         await asyncio.sleep(0.05)
     await message.answer(f"Готово\nОтправлено: {sent}\nОшибок: {failed}")
