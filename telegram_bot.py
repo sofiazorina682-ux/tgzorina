@@ -6,6 +6,7 @@ import html
 import json
 import logging
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from aiogram import Bot, Dispatcher, Router, types, F
@@ -19,6 +20,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 import aiohttp
+from aiohttp import web
 import aiosqlite
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -31,6 +33,9 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID") or "0")
 # Часовой пояс для рассылок по времени, часы от UTC
 UTC_OFFSET = int(os.getenv("UTC_OFFSET") or "7")
 TZ = timezone(timedelta(hours=UTC_OFFSET))
+# Публичный адрес сервиса нужен, чтобы считать переходы по ссылкам
+PUBLIC_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN")
+PORT = int(os.getenv("PORT") or "8080")
 
 if not BOT_TOKEN:
     raise ValueError("Не задан BOT_TOKEN")
@@ -109,6 +114,41 @@ async def init_db():
         await db.execute(
             "CREATE TABLE IF NOT EXISTS sent_buttons (bot_id INTEGER, text TEXT, PRIMARY KEY (bot_id, text))"
         )
+        # Заявки, нажатия кнопки и переходы по ссылке для статистики
+        await db.execute("CREATE TABLE IF NOT EXISTS events (bot_id INTEGER, user_id INTEGER, kind TEXT, at REAL)")
+        await db.execute("CREATE INDEX IF NOT EXISTS events_user ON events (bot_id, user_id, kind)")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS links (
+                token TEXT PRIMARY KEY,
+                bot_id INTEGER,
+                user_id INTEGER,
+                url TEXT,
+                UNIQUE (bot_id, user_id, url)
+            )
+        """)
+        # Отложенные сообщения после входа
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS followups (
+                bot_id INTEGER,
+                user_id INTEGER,
+                run_at REAL,
+                PRIMARY KEY (bot_id, user_id)
+            )
+        """)
+        await db.execute("CREATE TABLE IF NOT EXISTS blacklist (user_id INTEGER PRIMARY KEY, name TEXT)")
+        async with db.execute("SELECT 1 FROM settings WHERE key = 'events_since'") as cursor:
+            first_run = await cursor.fetchone() is None
+        if first_run:
+            # Старые заявки переносим в статистику; нажатия до этого момента не записывались
+            async with db.execute("SELECT bot_id, user_id, joined_at FROM subscribers") as cursor:
+                old = await cursor.fetchall()
+            await db.executemany(
+                "INSERT INTO events VALUES (?, ?, 'request', ?)",
+                [(b, u, datetime.fromisoformat(at).timestamp()) for b, u, at in old if at]
+            )
+            await db.execute(
+                "INSERT INTO settings VALUES ('events_since', ?)", (str(datetime.now().timestamp()),)
+            )
         defaults = [
             ("auto_accept", "1"),
             ("auto_accept_delay", "5"),
@@ -116,6 +156,10 @@ async def init_db():
             ("welcome_text", "Привет! Добро пожаловать в канал ❤️"),
             ("button_text", HUMAN_BUTTON),
             ("thanks_text", THANKS_TEXT),
+            ("followup_enabled", "0"),
+            ("followup_delay", "90"),
+            ("followup_text", "Ну как тебе канал?"),
+            ("notify_enabled", "1"),
             ("mailing_enabled", "1"),
         ]
         for key, value in defaults:
@@ -197,6 +241,9 @@ async def translate(text: str, language_code: str) -> str:
     lang = google_lang(language_code)
     if not lang or not text:
         return text
+    # Русский текст русскоязычному не переводим: переводчик путает короткие фразы с другими языками
+    if lang == "ru" and re.search("[а-яё]", text, re.IGNORECASE) and not re.search("[іїєґў]", text, re.IGNORECASE):
+        return text
     rows = await db_fetch("SELECT translated FROM translations WHERE lang = ? AND source = ?", (lang, text))
     if rows:
         return rows[0][0]
@@ -240,11 +287,56 @@ async def is_human_button(message: types.Message, bot: Bot) -> bool:
 async def thanks_text(bot_id: int, language_code: str) -> str:
     return await translate(await get_setting("thanks_text", bot_id), language_code)
 
+# ==================== СОБЫТИЯ, ССЫЛКИ, ЧЁРНЫЙ СПИСОК ====================
+URL_RE = re.compile(r"""https?://[^\s<>"]+[^\s<>".,;:!?)\]}»']""")
+
+async def add_event(bot_id: int, user_id: int, kind: str):
+    await db_execute("INSERT INTO events VALUES (?, ?, ?, ?)", (bot_id, user_id, kind, datetime.now().timestamp()))
+
+async def is_blocked(user_id: int) -> bool:
+    return bool(await db_fetch("SELECT 1 FROM blacklist WHERE user_id = ?", (user_id,)))
+
+async def track_links(text: str, bot_id: int, user_id: int) -> str:
+    """Заменяет ссылки на личные ссылки через наш адрес, чтобы посчитать переход."""
+    if not PUBLIC_DOMAIN:
+        return text
+    tracked = {}
+    for url in set(URL_RE.findall(text)):
+        await db_execute(
+            "INSERT OR IGNORE INTO links VALUES (?, ?, ?, ?)", (secrets.token_urlsafe(8), bot_id, user_id, url)
+        )
+        token = (await db_fetch(
+            "SELECT token FROM links WHERE bot_id = ? AND user_id = ? AND url = ?", (bot_id, user_id, url)
+        ))[0][0]
+        tracked[url] = f"https://{PUBLIC_DOMAIN}/l/{token}"
+    return URL_RE.sub(lambda m: tracked[m.group()], text)
+
+async def open_link(request: web.Request):
+    rows = await db_fetch("SELECT bot_id, user_id, url FROM links WHERE token = ?", (request.match_info["token"],))
+    if not rows:
+        raise web.HTTPNotFound()
+    bot_id, user_id, url = rows[0]
+    # Telegram сам открывает ссылки ради превью — это не переход
+    if request.method == "GET" and "TelegramBot" not in request.headers.get("User-Agent", ""):
+        await add_event(bot_id, user_id, "click")
+    raise web.HTTPFound(url)
+
+async def start_web():
+    app = web.Application()
+    app.router.add_get("/l/{token}", open_link)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    return runner
+
 # ==================== FSM ====================
 class SettingsStates(StatesGroup):
     waiting_welcome_text = State()
     waiting_button_text = State()
     waiting_thanks_text = State()
+    waiting_followup_delay = State()
+    waiting_followup_text = State()
+    waiting_block = State()
     waiting_delay = State()
     waiting_mailing_text = State()
     waiting_mailing_time = State()
@@ -302,7 +394,15 @@ async def handle_join_request(request: ChatJoinRequest, bot: Bot):
     user_id = user.id
     user_chat_id = request.user_chat_id
 
+    if await is_blocked(user_id):
+        try:
+            await bot.decline_chat_join_request(chat_id, user_id)
+        except Exception as e:
+            logging.error(f"Не удалось отклонить заявку {user_id}: {e}")
+        return
+
     await add_user(bot.id, user_id, user.username, user.full_name, user.language_code)
+    await add_event(bot.id, user_id, "request")
     logging.info(f"Заявка {user_id}: язык Telegram {user.language_code or 'не передан'}")
 
     # Приветствие
@@ -327,8 +427,20 @@ async def handle_join_request(request: ChatJoinRequest, bot: Bot):
         try:
             await bot.approve_chat_join_request(chat_id, user_id)
             logging.info(f"Принята заявка: {user_id} в {chat_id}")
+            await plan_followup(bot.id, user_id)
         except Exception as e:
             logging.error(f"Ошибка принятия {user_id}: {e}")
+    else:
+        # Заявки принимают вручную: отсчитываем от заявки
+        await plan_followup(bot.id, user_id)
+
+async def plan_followup(bot_id: int, user_id: int):
+    if await get_setting("followup_enabled", bot_id) == "1":
+        delay = int(await get_setting("followup_delay", bot_id))
+        await db_execute(
+            "INSERT OR REPLACE INTO followups VALUES (?, ?, ?)",
+            (bot_id, user_id, datetime.now().timestamp() + delay * 60)
+        )
 
 async def handle_my_chat_member(event: types.ChatMemberUpdated, bot: Bot):
     """Бота назначили админом или убрали из чата."""
@@ -340,18 +452,51 @@ async def handle_my_chat_member(event: types.ChatMemberUpdated, bot: Bot):
     elif status in ("left", "kicked", "member"):
         await remove_chat(bot.id, event.chat.id)
 
+background = set()
+
+def run_in_background(coroutine):
+    task = asyncio.create_task(coroutine)
+    background.add(task)
+    task.add_done_callback(background.discard)
+
+async def notify_admins(text: str):
+    for admin_id in {ADMIN_ID, *extra_admins} - {0}:
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception as e:
+            logging.warning(f"Уведомление {admin_id} не доставлено: {type(e).__name__}")
+
 async def remember_writer(handler, message: types.Message, data: dict):
     """Человек написал боту в личку — значит, этот бот может слать ему рассылки."""
     if message.chat.type == "private":
+        user, source = message.from_user, data["bot"]
+        admin = is_admin(user.id)
+        if not admin and await is_blocked(user.id):
+            return
         await db_execute(
             "UPDATE subscribers SET can_message = 1, lang = COALESCE(?, lang) WHERE bot_id = ? AND user_id = ?",
-            (message.from_user.language_code, data["bot"].id, message.from_user.id)
+            (user.language_code, source.id, user.id)
         )
+        if not admin and await get_setting("notify_enabled", source.id) == "1":
+            if await is_human_button(message, source):
+                action = "нажал кнопку"
+            else:
+                action = "написал: " + (message.text or message.caption or "вложение")[:500]
+            username = f" @{user.username}" if user.username else ""
+            name = (await bot_names()).get(source.id, "")
+            run_in_background(notify_admins(f"{name}\n{user.full_name}{username} (ID {user.id}) {action}"))
     return await handler(message, data)
 
+async def send_thanks(message: types.Message):
+    """Ответ после кнопки: считаем нажатие и подменяем ссылки на отслеживаемые."""
+    user, bot_id = message.from_user, message.bot.id
+    if await db_fetch("SELECT 1 FROM subscribers WHERE bot_id = ? AND user_id = ?", (bot_id, user.id)):
+        await add_event(bot_id, user.id, "press")
+    text = await thanks_text(bot_id, user.language_code)
+    await message.answer(await track_links(text, bot_id, user.id), reply_markup=ReplyKeyboardRemove())
+
 async def handle_human_button(message: types.Message):
-    thanks = await thanks_text(message.bot.id, message.from_user.language_code)
-    await message.answer(thanks, reply_markup=ReplyKeyboardRemove())
+    await send_thanks(message)
 
 def register_chat_handlers(dispatcher: Dispatcher):
     dispatcher.message.outer_middleware(remember_writer)
@@ -393,6 +538,7 @@ def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🤖 Боты: чаты, настройки, рассылка", callback_data="bots")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
+        [InlineKeyboardButton(text="🚫 Чёрный список", callback_data="blacklist")],
         [InlineKeyboardButton(text="👥 Админы", callback_data="admins")],
     ])
 
@@ -415,8 +561,7 @@ async def cmd_start_stranger(message: types.Message, command: CommandObject):
         await message.answer("Теперь вы владелец бота.\n\nПанель управления", reply_markup=main_menu())
         return
     if await db_fetch("SELECT 1 FROM subscribers WHERE bot_id = ? AND user_id = ?", (message.bot.id, user.id)):
-        thanks = await thanks_text(message.bot.id, user.language_code)
-        await message.answer(thanks, reply_markup=ReplyKeyboardRemove())
+        await send_thanks(message)
         return
     await message.answer(await translate("Этот бот только для админа.", user.language_code))
 
@@ -487,6 +632,7 @@ async def bot_view(bot_id: int):
     rows.append([InlineKeyboardButton(text="➕ Добавить канал или группу", callback_data=f"add_chat:{bot_id}")])
     rows.append([InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"settings:{bot_id}")])
     rows.append([InlineKeyboardButton(text="📨 Рассылка", callback_data=f"mailing:{bot_id}")])
+    rows.append([InlineKeyboardButton(text="📊 Статистика", callback_data=f"stats:{bot_id}")])
     rows.append([InlineKeyboardButton(text="⬇️ Скачать ID", callback_data=f"export_ids:{bot_id}")])
     if bot_id != bot.id:
         rows.append([InlineKeyboardButton(text="🗑 Удалить бота", callback_data=f"del_bot:{bot_id}")])
@@ -542,7 +688,7 @@ async def add_bot_finish(message: types.Message, state: FSMContext):
 async def del_bot(callback: types.CallbackQuery):
     bot_id = int(callback.data.split(":")[1])
     await stop_bot(bot_id)
-    for table in ("bots", "chats", "subscribers", "mailings"):
+    for table in ("bots", "chats", "subscribers", "mailings", "events", "links", "followups"):
         await db_execute(f"DELETE FROM {table} WHERE bot_id = ?", (bot_id,))
     await db_execute("DELETE FROM settings WHERE key LIKE ?", (f"{bot_id}:%",))
     await callback.answer("Бот удалён")
@@ -621,6 +767,11 @@ async def settings_view(bot_id: int):
         [InlineKeyboardButton(text="✏️ Текст приветствия", callback_data=f"set_welcome:{bot_id}")],
         [InlineKeyboardButton(text="🔘 Текст кнопки", callback_data=f"set_button:{bot_id}")],
         [InlineKeyboardButton(text="💌 Ответ после кнопки", callback_data=f"set_thanks:{bot_id}")],
+        [InlineKeyboardButton(text="⏰ Отложенное сообщение", callback_data=f"followup:{bot_id}")],
+        [InlineKeyboardButton(
+            text=f"🔔 Уведомления: {'✅' if await get_setting('notify_enabled', bot_id) == '1' else '❌'}",
+            callback_data=f"toggle_notify:{bot_id}"
+        )],
         [InlineKeyboardButton(text="◀️ Назад", callback_data=f"bot:{bot_id}")],
     ])
     return text, kb
@@ -643,6 +794,10 @@ async def toggle_setting(callback: types.CallbackQuery, key: str):
 @panel.callback_query(F.data.startswith("toggle_auto:"))
 async def toggle_auto(callback: types.CallbackQuery):
     await toggle_setting(callback, "auto_accept")
+
+@panel.callback_query(F.data.startswith("toggle_notify:"))
+async def toggle_notify(callback: types.CallbackQuery):
+    await toggle_setting(callback, "notify_enabled")
 
 @panel.callback_query(F.data.startswith("toggle_welcome:"))
 async def toggle_welcome(callback: types.CallbackQuery):
@@ -690,6 +845,9 @@ async def save_text(message: types.Message, state: FSMContext, key: str, limit: 
             await message.answer(f"Нужен обычный текст до {limit} символов, или /start для отмены")
         return
     bot_id = (await state.get_data())["bot_id"]
+    hidden = [e.url for e in message.entities or [] if e.type == "text_link"]
+    if hidden and key != "button_text":
+        text = "\n".join([text, *hidden])
     await set_setting(f"{bot_id}:{key}", text)
     await state.clear()
     await message.answer("Текст обновлён")
@@ -710,15 +868,199 @@ async def set_thanks_start(callback: types.CallbackQuery, state: FSMContext):
 async def set_thanks_finish(message: types.Message, state: FSMContext):
     await save_text(message, state, "thanks_text", 2000)
 
+async def stats_text(bot_id: int = None) -> str:
+    since = float(await get_setting("events_since") or 0)
+    midnight = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    now = datetime.now().timestamp()
+    where, params = ("AND r.bot_id = ?", (bot_id,)) if bot_id else ("", ())
+    lines = []
+    for title, start in (
+        ("Сегодня", midnight), ("За 7 дней", now - 7 * 86400), ("За 30 дней", now - 30 * 86400), ("За всё время", 0)
+    ):
+        did = "EXISTS (SELECT 1 FROM events e WHERE e.bot_id = r.bot_id AND e.user_id = r.user_id AND e.kind = '{}')"
+        total, tracked, pressed, clicked = (await db_fetch(
+            f"""SELECT COUNT(*), COALESCE(SUM(tracked), 0),
+                       COALESCE(SUM(tracked AND pressed), 0), COALESCE(SUM(tracked AND clicked), 0)
+                FROM (SELECT MAX(r.at) >= ? AS tracked,
+                             {did.format('press')} AS pressed, {did.format('click')} AS clicked
+                      FROM events r WHERE r.kind = 'request' AND r.at >= ? {where}
+                      GROUP BY r.bot_id, r.user_id)""",
+            (since, start, *params)
+        ))[0]
+        conversion = f"{pressed * 100 / tracked:.0f}%" if tracked else "—"
+        clicks = clicked if PUBLIC_DOMAIN else "не считаются"
+        lines.append(
+            f"<b>{title}</b>\nЗаявок: {total}\nНажали кнопку: {pressed} (конверсия {conversion})\n"
+            f"Перешли по ссылке: {clicks}"
+        )
+    note = f"Нажатия и конверсия считаются с {datetime.fromtimestamp(since, TZ):%d.%m.%Y %H:%M}."
+    return "\n\n".join(lines + [note])
+
 @panel.callback_query(F.data == "stats")
 async def show_stats(callback: types.CallbackQuery):
     total, messageable = await get_stats()
-    text = f"<b>Статистика</b>\n\nВсего: {total}\nМожно писать: {messageable}\n"
+    text = f"<b>Статистика по всем ботам</b>\n\nЛюдей всего: {total}\nМожно писать: {messageable}\n"
     counts = dict(await db_fetch("SELECT bot_id, COUNT(*) FROM subscribers GROUP BY bot_id"))
     for bot_id, name in (await bot_names()).items():
         text += f"\n{html.escape(name)}: {counts.get(bot_id, 0)}"
+    text += "\n\n" + await stats_text()
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="◀️ Назад", callback_data="back_main")]])
     await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+@panel.callback_query(F.data.startswith("stats:"))
+async def show_bot_stats(callback: types.CallbackQuery):
+    bot_id = callback_bot_id(callback)
+    name = (await bot_names()).get(bot_id, "Бот удалён")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="◀️ Назад", callback_data=f"bot:{bot_id}")]])
+    text = f"{html.escape(name)}\n\n{await stats_text(bot_id)}"
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+# ---------- отложенное сообщение ----------
+async def followup_view(bot_id: int):
+    enabled = await get_setting("followup_enabled", bot_id) == "1"
+    delay = await get_setting("followup_delay", bot_id)
+    text = (
+        f"<b>Отложенное сообщение</b>\n\n{'✅ Включено' if enabled else '❌ Выключено'}\n"
+        f"Через {delay} мин после входа\nТекст: <i>{short(await get_setting('followup_text', bot_id))}</i>\n\n"
+        "Дойдёт только тем, кто нажал кнопку или писал боту."
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Выключить" if enabled else "Включить", callback_data=f"toggle_followup:{bot_id}")],
+        [InlineKeyboardButton(text="⏱ Время", callback_data=f"followup_time:{bot_id}")],
+        [InlineKeyboardButton(text="✏️ Текст", callback_data=f"followup_text:{bot_id}")],
+        [InlineKeyboardButton(text="◀️ Назад", callback_data=f"settings:{bot_id}")],
+    ])
+    return text, kb
+
+async def edit_followup(callback: types.CallbackQuery):
+    text, kb = await followup_view(callback_bot_id(callback))
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+@panel.callback_query(F.data.startswith("followup:"))
+async def show_followup(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await edit_followup(callback)
+
+@panel.callback_query(F.data.startswith("toggle_followup:"))
+async def toggle_followup(callback: types.CallbackQuery):
+    bot_id = callback_bot_id(callback)
+    enabled = await get_setting("followup_enabled", bot_id) == "1"
+    await set_setting(f"{bot_id}:followup_enabled", "0" if enabled else "1")
+    if enabled:
+        await db_execute("DELETE FROM followups WHERE bot_id = ?", (bot_id,))
+    await edit_followup(callback)
+
+@panel.callback_query(F.data.startswith("followup_time:"))
+async def followup_time_start(callback: types.CallbackQuery, state: FSMContext):
+    await ask_for_bot(
+        callback, state, SettingsStates.waiting_followup_delay,
+        "Через сколько минут после входа писать? (60 — час, 120 — два часа)"
+    )
+
+@panel.message(SettingsStates.waiting_followup_delay)
+async def followup_time_finish(message: types.Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if text == "/start":
+        await cmd_start(message, state)
+    elif text.isdecimal() and 1 <= int(text) <= 10080:
+        bot_id = (await state.get_data())["bot_id"]
+        await set_setting(f"{bot_id}:followup_delay", text)
+        await state.clear()
+        await message.answer(f"Буду писать через {text} мин")
+    else:
+        await message.answer("Нужно число минут от 1 до 10080, или /start для отмены")
+
+@panel.callback_query(F.data.startswith("followup_text:"))
+async def followup_text_start(callback: types.CallbackQuery, state: FSMContext):
+    await ask_for_bot(callback, state, SettingsStates.waiting_followup_text, "Отправь текст отложенного сообщения:")
+
+@panel.message(SettingsStates.waiting_followup_text)
+async def followup_text_finish(message: types.Message, state: FSMContext):
+    await save_text(message, state, "followup_text", 2000)
+
+async def send_due_followups():
+    for bot_id, user_id in await db_fetch(
+        "SELECT bot_id, user_id FROM followups WHERE run_at <= ? LIMIT 200", (datetime.now().timestamp(),)
+    ):
+        await db_execute("DELETE FROM followups WHERE bot_id = ? AND user_id = ?", (bot_id, user_id))
+        sender = get_bot(bot_id)
+        rows = await db_fetch(
+            """SELECT lang FROM subscribers WHERE bot_id = ? AND user_id = ? AND can_message = 1
+               AND user_id NOT IN (SELECT user_id FROM blacklist)""",
+            (bot_id, user_id)
+        )
+        if sender is None or not rows or await get_setting("followup_enabled", bot_id) != "1":
+            continue
+        try:
+            await sender.send_message(user_id, await translate(await get_setting("followup_text", bot_id), rows[0][0]))
+        except Exception as e:
+            logging.warning(f"Отложенное сообщение {user_id} не доставлено: {type(e).__name__}")
+        await asyncio.sleep(0.05)
+
+# ---------- чёрный список ----------
+async def blacklist_view():
+    rows = await db_fetch("SELECT user_id, name FROM blacklist ORDER BY rowid DESC LIMIT 50")
+    total = (await db_fetch("SELECT COUNT(*) FROM blacklist"))[0][0]
+    text = f"Чёрный список: {total}. Им не пишут ни боты, ни рассылки, а заявки отклоняются."
+    if rows:
+        text += "\nНажми на человека, чтобы разблокировать."
+    return text, buttons(
+        *[(f"❌ {name}", f"unblock:{user_id}") for user_id, name in rows],
+        ("➕ Заблокировать", "block_add"), ("◀️ Назад", "back_main")
+    )
+
+@panel.callback_query(F.data == "blacklist")
+async def show_blacklist(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await blacklist_view()
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+@panel.callback_query(F.data == "block_add")
+async def block_start(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(SettingsStates.waiting_block)
+    await callback.message.answer(
+        "Отправь ID или @username человека, или перешли сюда его сообщение (/start для отмены)"
+    )
+    await callback.answer()
+
+@panel.message(SettingsStates.waiting_block)
+async def block_finish(message: types.Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if text == "/start":
+        await cmd_start(message, state)
+        return
+    origin = getattr(message.forward_origin, "sender_user", None)
+    user_id = None
+    if origin:
+        user_id = origin.id
+    elif message.forward_origin is None and text.isdecimal():
+        user_id = int(text)
+    elif message.forward_origin is None and text.startswith("@"):
+        rows = await db_fetch("SELECT user_id FROM subscribers WHERE username = ? COLLATE NOCASE", (text[1:],))
+        user_id = rows[0][0] if rows else None
+    if user_id is None:
+        await message.answer("Не нашёл человека. Отправь его ID (его видно в уведомлениях и в файле ID) или /start")
+        return
+    if is_admin(user_id):
+        await message.answer("Админа заблокировать нельзя")
+        return
+    rows = await db_fetch("SELECT full_name, username FROM subscribers WHERE user_id = ?", (user_id,))
+    name = f"{rows[0][0]} {'@' + rows[0][1] if rows[0][1] else ''}".strip() if rows else ""
+    await db_execute("INSERT OR REPLACE INTO blacklist VALUES (?, ?)", (user_id, f"{name} {user_id}".strip()[:60]))
+    await state.clear()
+    text, kb = await blacklist_view()
+    await message.answer(f"Заблокирован: {name or user_id}\n\n{text}", reply_markup=kb)
+
+@panel.callback_query(F.data.startswith("unblock:"))
+async def unblock(callback: types.CallbackQuery):
+    await db_execute("DELETE FROM blacklist WHERE user_id = ?", (int(callback.data.split(":")[1]),))
+    text, kb = await blacklist_view()
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer("Разблокирован")
 
 @panel.callback_query(F.data.startswith("export_ids:"))
 async def export_ids(callback: types.CallbackQuery):
@@ -747,7 +1089,8 @@ def buttons(*rows) -> InlineKeyboardMarkup:
 
 async def mailing_counts(bot_id: int):
     rows = await db_fetch(
-        "SELECT COALESCE(SUM(can_message = 1), 0), COUNT(*) FROM subscribers WHERE bot_id = ?", (bot_id,)
+        "SELECT COALESCE(SUM(can_message = 1), 0), COUNT(*) FROM subscribers WHERE bot_id = ? "
+        "AND user_id NOT IN (SELECT user_id FROM blacklist)", (bot_id,)
     )
     return rows[0]
 
@@ -826,7 +1169,8 @@ async def deliver(bot_id: int, content: dict):
     sent = failed = 0
     versions = {}  # язык -> переведённое сообщение
     for user_id, lang in await db_fetch(
-        "SELECT user_id, lang FROM subscribers WHERE bot_id = ? AND can_message = 1", (bot_id,)
+        "SELECT user_id, lang FROM subscribers WHERE bot_id = ? AND can_message = 1 "
+        "AND user_id NOT IN (SELECT user_id FROM blacklist)", (bot_id,)
     ):
         if lang not in versions:
             versions[lang] = await translate_content(content, lang)
@@ -1036,12 +1380,16 @@ async def main():
         except Exception as e:
             logging.error(f"Бот {bot_id} не запустился: {type(e).__name__}")
     scheduler.add_job(send_due_mailings, "interval", seconds=20)
+    scheduler.add_job(send_due_followups, "interval", seconds=20)
     scheduler.start()
+    web_runner = await start_web() if PUBLIC_DOMAIN else None
     try:
         await dp.start_polling(bot, allowed_updates=UPDATES)
     finally:
         for bot_id in list(running):
             await stop_bot(bot_id)
+        if web_runner:
+            await web_runner.cleanup()
 
 if __name__ == "__main__":
     asyncio.run(main())
