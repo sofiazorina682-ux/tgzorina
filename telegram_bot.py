@@ -101,6 +101,10 @@ async def init_db():
                 content TEXT
             )
         """)
+        # В базе, созданной раньше, колонки с языком ещё нет
+        async with db.execute("PRAGMA table_info(subscribers)") as cursor:
+            if "lang" not in [column[1] for column in await cursor.fetchall()]:
+                await db.execute("ALTER TABLE subscribers ADD COLUMN lang TEXT")
         defaults = [
             ("auto_accept", "1"),
             ("auto_accept_delay", "5"),
@@ -144,15 +148,16 @@ async def db_fetch(query: str, params: tuple = ()):
         async with db.execute(query, params) as cursor:
             return await cursor.fetchall()
 
-async def add_user(bot_id: int, user_id: int, username: str, full_name: str):
+async def add_user(bot_id: int, user_id: int, username: str, full_name: str, lang: str = None):
     await db_execute(
-        """INSERT INTO subscribers (bot_id, user_id, username, full_name, joined_at, can_message)
-           VALUES (?, ?, ?, ?, ?, ?)
+        """INSERT INTO subscribers (bot_id, user_id, username, full_name, joined_at, can_message, lang)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (bot_id, user_id) DO UPDATE SET
                username = excluded.username,
                full_name = excluded.full_name,
-               can_message = MAX(can_message, excluded.can_message)""",
-        (bot_id, user_id, username or "", full_name or "", datetime.now().isoformat(), 0)
+               can_message = MAX(can_message, excluded.can_message),
+               lang = COALESCE(excluded.lang, lang)""",
+        (bot_id, user_id, username or "", full_name or "", datetime.now().isoformat(), 0, lang)
     )
 
 async def add_chat(bot_id: int, chat_id: int, title: str):
@@ -192,8 +197,8 @@ async def translate(text: str, language_code: str) -> str:
     try:
         # Короткий таймаут: приветствие нельзя задерживать
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
-            params = {"client": "gtx", "sl": "auto", "tl": lang, "dt": "t", "q": text}
-            async with session.get(TRANSLATE_URL, params=params) as response:
+            params = {"client": "gtx", "sl": "auto", "tl": lang, "dt": "t"}
+            async with session.post(TRANSLATE_URL, params=params, data={"q": text}) as response:
                 response.raise_for_status()
                 data = await response.json(content_type=None)
         # Если текст уже на языке пользователя, оставляем его как есть
@@ -276,7 +281,8 @@ async def handle_join_request(request: ChatJoinRequest, bot: Bot):
     user_id = user.id
     user_chat_id = request.user_chat_id
 
-    await add_user(bot.id, user_id, user.username, user.full_name)
+    await add_user(bot.id, user_id, user.username, user.full_name, user.language_code)
+    logging.info(f"Заявка {user_id}: язык Telegram {user.language_code or 'не передан'}")
 
     # Приветствие
     if await get_setting("welcome_enabled", bot.id) == "1":
@@ -317,8 +323,8 @@ async def remember_writer(handler, message: types.Message, data: dict):
     """Человек написал боту в личку — значит, этот бот может слать ему рассылки."""
     if message.chat.type == "private":
         await db_execute(
-            "UPDATE subscribers SET can_message = 1 WHERE bot_id = ? AND user_id = ?",
-            (data["bot"].id, message.from_user.id)
+            "UPDATE subscribers SET can_message = 1, lang = COALESCE(?, lang) WHERE bot_id = ? AND user_id = ?",
+            (message.from_user.language_code, data["bot"].id, message.from_user.id)
         )
     return await handler(message, data)
 
@@ -726,6 +732,20 @@ async def send_content(sender: Bot, chat_id: int, content: dict, media=None):
     extra = {} if kind in NO_CAPTION else {"caption": content["text"], "caption_entities": entities}
     return await getattr(sender, f"send_{kind}")(chat_id, media or content["file_id"], **extra)
 
+async def translate_content(content: dict, language_code: str) -> dict:
+    """Переводит текст или подпись. Оформление при переводе теряется, ссылки сохраняются."""
+    text = content["text"]
+    translated = await translate(text, language_code)
+    if translated == text:
+        return content
+    # Ссылки, спрятанные под словами, переносим в конец сообщения
+    links = [e["url"] for e in content["entities"] if e["type"] == "text_link"]
+    translated = "\n".join([translated] + ([""] + links if links else []))
+    limit = 4096 if content["kind"] == "text" else 1024
+    if len(translated.encode("utf-16-le")) // 2 > limit:
+        return content
+    return {**content, "text": translated, "entities": []}
+
 async def deliver(bot_id: int, content: dict):
     """Отправляет всем, кому этот бот может писать. Возвращает текст отчёта."""
     sender = get_bot(bot_id)
@@ -744,15 +764,18 @@ async def deliver(bot_id: int, content: dict):
             "voice": ".ogg", "audio": ".mp3", "sticker": ".webp",
         }.get(content["kind"], ""))
     sent = failed = 0
-    for (user_id,) in await db_fetch(
-        "SELECT user_id FROM subscribers WHERE bot_id = ? AND can_message = 1", (bot_id,)
+    versions = {}  # язык -> переведённое сообщение
+    for user_id, lang in await db_fetch(
+        "SELECT user_id, lang FROM subscribers WHERE bot_id = ? AND can_message = 1", (bot_id,)
     ):
+        if lang not in versions:
+            versions[lang] = await translate_content(content, lang)
         try:
             try:
-                result = await send_content(sender, user_id, content, media)
+                result = await send_content(sender, user_id, versions[lang], media)
             except TelegramRetryAfter as e:
                 await asyncio.sleep(e.retry_after)
-                result = await send_content(sender, user_id, content, media)
+                result = await send_content(sender, user_id, versions[lang], media)
             sent += 1
             if isinstance(media, BufferedInputFile):
                 # Файл загружен один раз, дальше шлём по его file_id
@@ -787,7 +810,8 @@ async def mailing_preview(message: types.Message, state: FSMContext):
     ready, _ = await mailing_counts(bot_id)
     await send_content(bot, message.chat.id, content)  # так это увидят получатели
     await message.answer(
-        f"Отправить это сообщение? Получателей: {ready}",
+        f"Отправить это сообщение? Получателей: {ready}\n"
+        "Каждый получит его на языке своего Telegram. В переводе пропадает жирный и другое оформление.",
         reply_markup=buttons(
             ("✅ Отправить сейчас", f"mail_send:{draft_id}"),
             ("⏰ Запланировать", f"mail_plan:{draft_id}"),
