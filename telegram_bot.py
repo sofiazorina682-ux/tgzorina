@@ -136,19 +136,14 @@ async def init_db():
             )
         """)
         await db.execute("CREATE TABLE IF NOT EXISTS blacklist (user_id INTEGER PRIMARY KEY, name TEXT)")
-        async with db.execute("SELECT 1 FROM settings WHERE key = 'events_since'") as cursor:
-            first_run = await cursor.fetchone() is None
-        if first_run:
-            # Старые заявки переносим в статистику; нажатия до этого момента не записывались
-            async with db.execute("SELECT bot_id, user_id, joined_at FROM subscribers") as cursor:
-                old = await cursor.fetchall()
-            await db.executemany(
-                "INSERT INTO events VALUES (?, ?, 'request', ?)",
-                [(b, u, datetime.fromisoformat(at).timestamp()) for b, u, at in old if at]
-            )
-            await db.execute(
-                "INSERT INTO settings VALUES ('events_since', ?)", (str(datetime.now().timestamp()),)
-            )
+        # Разовый сброс статистики по просьбе владельца: счёт заявок и нажатий начинается заново
+        async with db.execute("SELECT 1 FROM settings WHERE key = 'stats_reset_1'") as cursor:
+            reset_needed = await cursor.fetchone() is None
+        if reset_needed:
+            now = str(datetime.now().timestamp())
+            await db.execute("DELETE FROM events")
+            await db.execute("INSERT OR REPLACE INTO settings VALUES ('events_since', ?)", (now,))
+            await db.execute("INSERT INTO settings VALUES ('stats_reset_1', ?)", (now,))
         defaults = [
             ("auto_accept", "1"),
             ("auto_accept_delay", "5"),
@@ -884,29 +879,19 @@ async def stats_text(bot_id: int = None) -> str:
     since = float(await get_setting("events_since") or 0)
     midnight = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     now = datetime.now().timestamp()
-    where, params = ("AND r.bot_id = ?", (bot_id,)) if bot_id else ("", ())
+    where, params = ("AND bot_id = ?", (bot_id,)) if bot_id else ("", ())
     lines = []
     for title, start in (
         ("Сегодня", midnight), ("За 7 дней", now - 7 * 86400), ("За 30 дней", now - 30 * 86400), ("За всё время", 0)
     ):
-        did = "EXISTS (SELECT 1 FROM events e WHERE e.bot_id = r.bot_id AND e.user_id = r.user_id AND e.kind = '{}')"
-        total, tracked, pressed = (await db_fetch(
-            f"""SELECT COUNT(*), COALESCE(SUM(tracked), 0),
-                       COALESCE(SUM(tracked AND pressed), 0)
-                FROM (SELECT MAX(r.at) >= ? AS tracked,
-                             {did.format('press')} AS pressed
-                      FROM events r WHERE r.kind = 'request' AND r.at >= ? {where}
-                      GROUP BY r.bot_id, r.user_id)""",
-            (since, start, *params)
-        ))[0]
-        conversion = f"{pressed * 100 / tracked:.0f}% ({pressed} из {tracked} заявок)" if tracked else "—"
-        lines.append(
-            f"<b>{title}</b>\nЗаявок: {total}\nНажали кнопку: {pressed}\nКонверсия: {conversion}"
-        )
-    note = (
-        f"Нажатия считаются с {datetime.fromtimestamp(since, TZ):%d.%m.%Y %H:%M}, "
-        "поэтому конверсия берёт только заявки с этого времени."
-    )
+        # Каждый человек считается один раз на бота, сколько бы раз он ни нажал
+        counts = dict(await db_fetch(
+            f"""SELECT kind, COUNT(*) FROM (SELECT DISTINCT kind, bot_id, user_id FROM events
+                WHERE at >= ? {where}) GROUP BY kind""",
+            (start, *params)
+        ))
+        lines.append(f"<b>{title}</b>\nЗаявок: {counts.get('request', 0)}\nНажали кнопку: {counts.get('press', 0)}")
+    note = f"Счёт идёт с {datetime.fromtimestamp(since, TZ):%d.%m.%Y %H:%M}."
     return "\n\n".join(lines + [note])
 
 @panel.callback_query(F.data == "stats")
