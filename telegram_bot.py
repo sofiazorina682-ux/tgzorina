@@ -153,6 +153,7 @@ async def init_db():
             ("auto_accept", "1"),
             ("auto_accept_delay", "5"),
             ("welcome_enabled", "1"),
+            ("welcome_delay", "0"),
             ("welcome_text", "Привет! Добро пожаловать в канал ❤️"),
             ("button_text", HUMAN_BUTTON),
             ("thanks_text", THANKS_TEXT),
@@ -332,6 +333,7 @@ async def start_web():
 # ==================== FSM ====================
 class SettingsStates(StatesGroup):
     waiting_welcome_text = State()
+    waiting_welcome_delay = State()
     waiting_button_text = State()
     waiting_thanks_text = State()
     waiting_followup_delay = State()
@@ -406,7 +408,10 @@ async def handle_join_request(request: ChatJoinRequest, bot: Bot):
     logging.info(f"Заявка {user_id}: язык Telegram {user.language_code or 'не передан'}")
 
     # Приветствие
+    waited = 0
     if await get_setting("welcome_enabled", bot.id) == "1":
+        waited = int(await get_setting("welcome_delay", bot.id))
+        await asyncio.sleep(waited)
         welcome_text = await get_setting("welcome_text", bot.id)
         try:
             # Пока человек сам не напишет боту, Telegram не даст слать ему рассылки
@@ -423,7 +428,8 @@ async def handle_join_request(request: ChatJoinRequest, bot: Bot):
     # Автоприём
     if await get_setting("auto_accept", bot.id) == "1":
         delay = int(await get_setting("auto_accept_delay", bot.id) or "5")
-        await asyncio.sleep(delay)
+        # Приветствие уходит только до принятия, поэтому раньше него не принимаем
+        await asyncio.sleep(max(delay - waited, 0))
         try:
             await bot.approve_chat_join_request(chat_id, user_id)
             logging.info(f"Принята заявка: {user_id} в {chat_id}")
@@ -756,15 +762,17 @@ async def settings_view(bot_id: int):
         f"Автоприём: {'✅' if auto == '1' else '❌'}\n"
         f"Задержка: {delay} сек\n"
         f"Приветствие: {'✅' if welcome == '1' else '❌'}\n"
+        f"Задержка приветствия: {await get_setting('welcome_delay', bot_id)} сек\n"
         f"Текст: <i>{short(welcome_text)}</i>\n"
         f"Кнопка: <i>{short(await get_setting('button_text', bot_id))}</i>\n"
         f"После кнопки: <i>{short(await get_setting('thanks_text', bot_id))}</i>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Автоприём", callback_data=f"toggle_auto:{bot_id}")],
-        [InlineKeyboardButton(text="⏱ Задержка", callback_data=f"set_delay:{bot_id}")],
+        [InlineKeyboardButton(text="⏱ Задержка приёма", callback_data=f"set_delay:{bot_id}")],
         [InlineKeyboardButton(text="💬 Приветствие", callback_data=f"toggle_welcome:{bot_id}")],
         [InlineKeyboardButton(text="✏️ Текст приветствия", callback_data=f"set_welcome:{bot_id}")],
+        [InlineKeyboardButton(text="⏳ Задержка приветствия", callback_data=f"welcome_delay:{bot_id}")],
         [InlineKeyboardButton(text="🔘 Текст кнопки", callback_data=f"set_button:{bot_id}")],
         [InlineKeyboardButton(text="💌 Ответ после кнопки", callback_data=f"set_thanks:{bot_id}")],
         [InlineKeyboardButton(text="⏰ Отложенное сообщение", callback_data=f"followup:{bot_id}")],
@@ -824,6 +832,27 @@ async def set_delay_finish(message: types.Message, state: FSMContext):
     else:
         await message.answer("Нужно число")
     await state.clear()
+
+@panel.callback_query(F.data.startswith("welcome_delay:"))
+async def welcome_delay_start(callback: types.CallbackQuery, state: FSMContext):
+    await ask_for_bot(
+        callback, state, SettingsStates.waiting_welcome_delay,
+        "Через сколько секунд после заявки отправить приветствие? От 0 (сразу) до 290.\n"
+        "Дольше Telegram писать не разрешает. Заявка не примется раньше приветствия."
+    )
+
+@panel.message(SettingsStates.waiting_welcome_delay)
+async def welcome_delay_finish(message: types.Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if text == "/start":
+        await cmd_start(message, state)
+    elif text.isdecimal() and int(text) <= 290:
+        bot_id = (await state.get_data())["bot_id"]
+        await set_setting(f"{bot_id}:welcome_delay", str(int(text)))
+        await state.clear()
+        await message.answer(f"Приветствие будет через {int(text)} сек после заявки")
+    else:
+        await message.answer("Нужно число секунд от 0 до 290, или /start для отмены")
 
 @panel.callback_query(F.data.startswith("set_welcome:"))
 async def set_welcome_start(callback: types.CallbackQuery, state: FSMContext):
