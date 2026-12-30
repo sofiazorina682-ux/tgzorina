@@ -33,7 +33,7 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID") or "0")
 # Часовой пояс для рассылок по времени, часы от UTC
 UTC_OFFSET = int(os.getenv("UTC_OFFSET") or "7")
 TZ = timezone(timedelta(hours=UTC_OFFSET))
-# Публичный адрес сервиса нужен, чтобы считать переходы по ссылкам
+# Публичный адрес нужен только для старых ссылок из уже отправленных сообщений
 PUBLIC_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN")
 PORT = int(os.getenv("PORT") or "8080")
 
@@ -289,38 +289,18 @@ async def thanks_text(bot_id: int, language_code: str) -> str:
     return await translate(await get_setting("thanks_text", bot_id), language_code)
 
 # ==================== СОБЫТИЯ, ССЫЛКИ, ЧЁРНЫЙ СПИСОК ====================
-URL_RE = re.compile(r"""https?://[^\s<>"]+[^\s<>".,;:!?)\]}»']""")
-
 async def add_event(bot_id: int, user_id: int, kind: str):
     await db_execute("INSERT INTO events VALUES (?, ?, ?, ?)", (bot_id, user_id, kind, datetime.now().timestamp()))
 
 async def is_blocked(user_id: int) -> bool:
     return bool(await db_fetch("SELECT 1 FROM blacklist WHERE user_id = ?", (user_id,)))
 
-async def track_links(text: str, bot_id: int, user_id: int) -> str:
-    """Заменяет ссылки на личные ссылки через наш адрес, чтобы посчитать переход."""
-    if not PUBLIC_DOMAIN:
-        return text
-    tracked = {}
-    for url in set(URL_RE.findall(text)):
-        await db_execute(
-            "INSERT OR IGNORE INTO links VALUES (?, ?, ?, ?)", (secrets.token_urlsafe(8), bot_id, user_id, url)
-        )
-        token = (await db_fetch(
-            "SELECT token FROM links WHERE bot_id = ? AND user_id = ? AND url = ?", (bot_id, user_id, url)
-        ))[0][0]
-        tracked[url] = f"https://{PUBLIC_DOMAIN}/l/{token}"
-    return URL_RE.sub(lambda m: tracked[m.group()], text)
-
 async def open_link(request: web.Request):
-    rows = await db_fetch("SELECT bot_id, user_id, url FROM links WHERE token = ?", (request.match_info["token"],))
+    """Старые подменённые ссылки из уже отправленных сообщений должны открываться."""
+    rows = await db_fetch("SELECT url FROM links WHERE token = ?", (request.match_info["token"],))
     if not rows:
         raise web.HTTPNotFound()
-    bot_id, user_id, url = rows[0]
-    # Telegram сам открывает ссылки ради превью — это не переход
-    if request.method == "GET" and "TelegramBot" not in request.headers.get("User-Agent", ""):
-        await add_event(bot_id, user_id, "click")
-    raise web.HTTPFound(url)
+    raise web.HTTPFound(rows[0][0])
 
 async def start_web():
     app = web.Application()
@@ -494,12 +474,12 @@ async def remember_writer(handler, message: types.Message, data: dict):
     return await handler(message, data)
 
 async def send_thanks(message: types.Message):
-    """Ответ после кнопки: считаем нажатие и подменяем ссылки на отслеживаемые."""
+    """Ответ после кнопки: считаем нажатие."""
     user, bot_id = message.from_user, message.bot.id
     if await db_fetch("SELECT 1 FROM subscribers WHERE bot_id = ? AND user_id = ?", (bot_id, user.id)):
         await add_event(bot_id, user.id, "press")
     text = await thanks_text(bot_id, user.language_code)
-    await message.answer(await track_links(text, bot_id, user.id), reply_markup=ReplyKeyboardRemove())
+    await message.answer(text, reply_markup=ReplyKeyboardRemove())
 
 async def handle_human_button(message: types.Message):
     await send_thanks(message)
@@ -765,7 +745,9 @@ async def settings_view(bot_id: int):
         f"Задержка приветствия: {await get_setting('welcome_delay', bot_id)} сек\n"
         f"Текст: <i>{short(welcome_text)}</i>\n"
         f"Кнопка: <i>{short(await get_setting('button_text', bot_id))}</i>\n"
-        f"После кнопки: <i>{short(await get_setting('thanks_text', bot_id))}</i>"
+        f"После кнопки: <i>{short(await get_setting('thanks_text', bot_id))}</i>\n\n"
+        "ℹ️ Сначала приходит приветствие, потом принимается заявка. Если задержка приветствия больше "
+        "задержки приёма, человека примут только после приветствия."
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Автоприём", callback_data=f"toggle_auto:{bot_id}")],
@@ -821,7 +803,8 @@ async def ask_for_bot(callback: types.CallbackQuery, state: FSMContext, new_stat
 
 @panel.callback_query(F.data.startswith("set_delay:"))
 async def set_delay_start(callback: types.CallbackQuery, state: FSMContext):
-    await ask_for_bot(callback, state, SettingsStates.waiting_delay, "Введи задержку в секундах:")
+    await ask_for_bot(callback, state, SettingsStates.waiting_delay, "Через сколько секунд после заявки принять человека?\n"
+                      "Если задержка приветствия больше, приём будет сразу после приветствия.")
 
 @panel.message(SettingsStates.waiting_delay)
 async def set_delay_finish(message: types.Message, state: FSMContext):
@@ -907,20 +890,18 @@ async def stats_text(bot_id: int = None) -> str:
         ("Сегодня", midnight), ("За 7 дней", now - 7 * 86400), ("За 30 дней", now - 30 * 86400), ("За всё время", 0)
     ):
         did = "EXISTS (SELECT 1 FROM events e WHERE e.bot_id = r.bot_id AND e.user_id = r.user_id AND e.kind = '{}')"
-        total, tracked, pressed, clicked = (await db_fetch(
+        total, tracked, pressed = (await db_fetch(
             f"""SELECT COUNT(*), COALESCE(SUM(tracked), 0),
-                       COALESCE(SUM(tracked AND pressed), 0), COALESCE(SUM(tracked AND clicked), 0)
+                       COALESCE(SUM(tracked AND pressed), 0)
                 FROM (SELECT MAX(r.at) >= ? AS tracked,
-                             {did.format('press')} AS pressed, {did.format('click')} AS clicked
+                             {did.format('press')} AS pressed
                       FROM events r WHERE r.kind = 'request' AND r.at >= ? {where}
                       GROUP BY r.bot_id, r.user_id)""",
             (since, start, *params)
         ))[0]
         conversion = f"{pressed * 100 / tracked:.0f}%" if tracked else "—"
-        clicks = clicked if PUBLIC_DOMAIN else "не считаются"
         lines.append(
-            f"<b>{title}</b>\nЗаявок: {total}\nНажали кнопку: {pressed} (конверсия {conversion})\n"
-            f"Перешли по ссылке: {clicks}"
+            f"<b>{title}</b>\nЗаявок: {total}\nНажали кнопку: {pressed} (конверсия {conversion})"
         )
     note = f"Нажатия и конверсия считаются с {datetime.fromtimestamp(since, TZ):%d.%m.%Y %H:%M}."
     return "\n\n".join(lines + [note])
