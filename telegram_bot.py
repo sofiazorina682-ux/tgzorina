@@ -745,7 +745,9 @@ async def settings_view(bot_id: int):
         f"Задержка приветствия: {await get_setting('welcome_delay', bot_id)} сек\n"
         f"Текст: <i>{short(welcome_text)}</i>\n"
         f"Кнопка: <i>{short(await get_setting('button_text', bot_id))}</i>\n"
-        f"После кнопки: <i>{short(await get_setting('thanks_text', bot_id))}</i>"
+        f"После кнопки: <i>{short(await get_setting('thanks_text', bot_id))}</i>\n\n"
+        "ℹ️ Сначала приходит приветствие, потом принимается заявка. Если задержка приветствия больше "
+        "задержки приёма, человека примут только после приветствия."
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Автоприём", callback_data=f"toggle_auto:{bot_id}")],
@@ -801,7 +803,8 @@ async def ask_for_bot(callback: types.CallbackQuery, state: FSMContext, new_stat
 
 @panel.callback_query(F.data.startswith("set_delay:"))
 async def set_delay_start(callback: types.CallbackQuery, state: FSMContext):
-    await ask_for_bot(callback, state, SettingsStates.waiting_delay, "Введи задержку в секундах:")
+    await ask_for_bot(callback, state, SettingsStates.waiting_delay, "Через сколько секунд после заявки принять человека?\n"
+                      "Если задержка приветствия больше, приём будет сразу после приветствия.")
 
 @panel.message(SettingsStates.waiting_delay)
 async def set_delay_finish(message: types.Message, state: FSMContext):
