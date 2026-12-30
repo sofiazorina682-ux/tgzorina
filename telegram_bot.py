@@ -473,10 +473,10 @@ async def remember_writer(handler, message: types.Message, data: dict):
             run_in_background(notify_admins(f"{name}\n{user.full_name}{username} (ID {user.id}) {action}"))
     return await handler(message, data)
 
-async def send_thanks(message: types.Message):
-    """Ответ после кнопки: считаем нажатие."""
+async def send_thanks(message: types.Message, pressed: bool = True):
+    """Ответ после кнопки; pressed=False, если это /start, а не нажатие."""
     user, bot_id = message.from_user, message.bot.id
-    if await db_fetch("SELECT 1 FROM subscribers WHERE bot_id = ? AND user_id = ?", (bot_id, user.id)):
+    if pressed and await db_fetch("SELECT 1 FROM subscribers WHERE bot_id = ? AND user_id = ?", (bot_id, user.id)):
         await add_event(bot_id, user.id, "press")
     text = await thanks_text(bot_id, user.language_code)
     await message.answer(text, reply_markup=ReplyKeyboardRemove())
@@ -547,7 +547,7 @@ async def cmd_start_stranger(message: types.Message, command: CommandObject):
         await message.answer("Теперь вы владелец бота.\n\nПанель управления", reply_markup=main_menu())
         return
     if await db_fetch("SELECT 1 FROM subscribers WHERE bot_id = ? AND user_id = ?", (message.bot.id, user.id)):
-        await send_thanks(message)
+        await send_thanks(message, pressed=False)
         return
     await message.answer(await translate("Этот бот только для админа.", user.language_code))
 
@@ -899,11 +899,14 @@ async def stats_text(bot_id: int = None) -> str:
                       GROUP BY r.bot_id, r.user_id)""",
             (since, start, *params)
         ))[0]
-        conversion = f"{pressed * 100 / tracked:.0f}%" if tracked else "—"
+        conversion = f"{pressed * 100 / tracked:.0f}% ({pressed} из {tracked} заявок)" if tracked else "—"
         lines.append(
-            f"<b>{title}</b>\nЗаявок: {total}\nНажали кнопку: {pressed} (конверсия {conversion})"
+            f"<b>{title}</b>\nЗаявок: {total}\nНажали кнопку: {pressed}\nКонверсия: {conversion}"
         )
-    note = f"Нажатия и конверсия считаются с {datetime.fromtimestamp(since, TZ):%d.%m.%Y %H:%M}."
+    note = (
+        f"Нажатия считаются с {datetime.fromtimestamp(since, TZ):%d.%m.%Y %H:%M}, "
+        "поэтому конверсия берёт только заявки с этого времени."
+    )
     return "\n\n".join(lines + [note])
 
 @panel.callback_query(F.data == "stats")
