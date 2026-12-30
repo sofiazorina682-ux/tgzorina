@@ -31,7 +31,7 @@ if not BOT_TOKEN:
     raise ValueError("Не задан BOT_TOKEN")
 
 HUMAN_BUTTON = "✅ Я не робот"
-THANKS_TEXT = "Спасибо; вас добавят в канал в течение минуты."
+THANKS_TEXT = "Спасибо, вас добавят в канал в течение минуты."
 TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 
 # ==================== БАЗА ДАННЫХ ====================
@@ -441,6 +441,7 @@ async def bot_view(bot_id: int):
     rows.append([InlineKeyboardButton(text="➕ Добавить канал или группу", callback_data=f"add_chat:{bot_id}")])
     rows.append([InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"settings:{bot_id}")])
     rows.append([InlineKeyboardButton(text="📨 Рассылка", callback_data=f"mailing:{bot_id}")])
+    rows.append([InlineKeyboardButton(text="🆔 Рассылка по ID", callback_data=f"mail_ids:{bot_id}")])
     if bot_id != bot.id:
         rows.append([InlineKeyboardButton(text="🗑 Удалить бота", callback_data=f"del_bot:{bot_id}")])
     rows.append([InlineKeyboardButton(text="◀️ Назад", callback_data="bots")])
@@ -643,10 +644,25 @@ async def mail_now_start(callback: types.CallbackQuery, state: FSMContext):
         callback, state, SettingsStates.waiting_mailing_text,
         "Отправь текст рассылки подписчикам этого бота (или /start для отмены):"
     )
+    await state.update_data(by_id=False)
+
+@panel.callback_query(F.data.startswith("mail_ids:"))
+async def mail_ids_start(callback: types.CallbackQuery, state: FSMContext):
+    """Рассылка по ID всех, кто подавал заявку, даже если они не нажали кнопку."""
+    count = (await db_fetch(
+        "SELECT COUNT(*) FROM subscribers WHERE bot_id = ?", (callback_bot_id(callback),)
+    ))[0][0]
+    await ask_for_bot(
+        callback, state, SettingsStates.waiting_mailing_text,
+        f"Сохранено ID подавших заявку: {count}. Отправь текст рассылки (или /start для отмены).\n"
+        "Telegram не доставит сообщение тем, кто не нажал кнопку и не писал боту."
+    )
+    await state.update_data(by_id=True)
 
 @panel.message(SettingsStates.waiting_mailing_text)
 async def mail_now_send(message: types.Message, state: FSMContext):
-    bot_id = (await state.get_data())["bot_id"]
+    data = await state.get_data()
+    bot_id = data["bot_id"]
     await state.clear()
     sender = get_bot(bot_id)
     if sender is None:
@@ -654,7 +670,8 @@ async def mail_now_send(message: types.Message, state: FSMContext):
         return
     sent = failed = 0
     for (user_id,) in await db_fetch(
-        "SELECT user_id FROM subscribers WHERE bot_id = ? AND can_message = 1", (bot_id,)
+        "SELECT user_id FROM subscribers WHERE bot_id = ? AND (can_message = 1 OR ?)",
+        (bot_id, data.get("by_id", False))
     ):
         try:
             await sender.send_message(user_id, message.text or "")
@@ -662,7 +679,7 @@ async def mail_now_send(message: types.Message, state: FSMContext):
         except Exception:
             failed += 1
         await asyncio.sleep(0.05)
-    await message.answer(f"Готово\nОтправлено: {sent}\nОшибок: {failed}")
+    await message.answer(f"Готово\nОтправлено: {sent}\nНе доставлено: {failed}")
 
 @panel.callback_query(F.data == "back_main")
 async def back_main(callback: types.CallbackQuery, state: FSMContext):
