@@ -3,15 +3,17 @@
 
 import asyncio
 import html
+import json
 import logging
 import os
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from aiogram import Bot, Dispatcher, Router, types, F
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     ChatJoinRequest, InlineKeyboardMarkup, InlineKeyboardButton,
-    ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove,
+    ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, BufferedInputFile, MessageEntity,
 )
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.context import FSMContext
@@ -26,6 +28,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID") or "0")
 # Необязательно: остальные каналы и группы добавляются прямо в боте
 CHANNEL_ID = int(os.getenv("CHANNEL_ID") or "0")
+# Часовой пояс для рассылок по времени, часы от UTC
+UTC_OFFSET = int(os.getenv("UTC_OFFSET") or "7")
+TZ = timezone(timedelta(hours=UTC_OFFSET))
 
 if not BOT_TOKEN:
     raise ValueError("Не задан BOT_TOKEN")
@@ -84,6 +89,16 @@ async def init_db():
                 source TEXT,
                 translated TEXT,
                 PRIMARY KEY (lang, source)
+            )
+        """)
+        # Рассылки, запланированные на время
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS mailings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_id INTEGER,
+                admin_id INTEGER,
+                run_at REAL,
+                content TEXT
             )
         """)
         defaults = [
@@ -206,6 +221,7 @@ class SettingsStates(StatesGroup):
     waiting_welcome_text = State()
     waiting_delay = State()
     waiting_mailing_text = State()
+    waiting_mailing_time = State()
     waiting_bot_token = State()
     waiting_chat = State()
 
@@ -441,7 +457,7 @@ async def bot_view(bot_id: int):
     rows.append([InlineKeyboardButton(text="➕ Добавить канал или группу", callback_data=f"add_chat:{bot_id}")])
     rows.append([InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"settings:{bot_id}")])
     rows.append([InlineKeyboardButton(text="📨 Рассылка", callback_data=f"mailing:{bot_id}")])
-    rows.append([InlineKeyboardButton(text="🆔 Рассылка по ID", callback_data=f"mail_ids:{bot_id}")])
+    rows.append([InlineKeyboardButton(text="⬇️ Скачать ID", callback_data=f"export_ids:{bot_id}")])
     if bot_id != bot.id:
         rows.append([InlineKeyboardButton(text="🗑 Удалить бота", callback_data=f"del_bot:{bot_id}")])
     rows.append([InlineKeyboardButton(text="◀️ Назад", callback_data="bots")])
@@ -496,7 +512,7 @@ async def add_bot_finish(message: types.Message, state: FSMContext):
 async def del_bot(callback: types.CallbackQuery):
     bot_id = int(callback.data.split(":")[1])
     await stop_bot(bot_id)
-    for table in ("bots", "chats", "subscribers"):
+    for table in ("bots", "chats", "subscribers", "mailings"):
         await db_execute(f"DELETE FROM {table} WHERE bot_id = ?", (bot_id,))
     await db_execute("DELETE FROM settings WHERE key LIKE ?", (f"{bot_id}:%",))
     await callback.answer("Бот удалён")
@@ -638,48 +654,280 @@ async def show_stats(callback: types.CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="◀️ Назад", callback_data="back_main")]])
     await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
+@panel.callback_query(F.data.startswith("export_ids:"))
+async def export_ids(callback: types.CallbackQuery):
+    bot_id = callback_bot_id(callback)
+    rows = await db_fetch("SELECT user_id FROM subscribers WHERE bot_id = ? ORDER BY joined_at", (bot_id,))
+    if not rows:
+        await callback.answer("Пока никто не подавал заявку", show_alert=True)
+        return
+    data = "".join(f"{user_id}\n" for (user_id,) in rows).encode()
+    name = (await bot_names()).get(bot_id, "Бот удалён")
+    await callback.message.answer_document(
+        BufferedInputFile(data, filename=f"ids_{bot_id}.txt"), caption=f"{name}\nID: {len(rows)}"
+    )
+    await callback.answer()
+
+# ==================== РАССЫЛКА ====================
+drafts = {}  # номер черновика -> (bot_id, содержимое); до подтверждения отправки
+mailing_tasks = set()
+MEDIA = ("animation", "photo", "video", "video_note", "voice", "audio", "document", "sticker")
+NO_CAPTION = ("video_note", "sticker")
+
+def buttons(*rows) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=text, callback_data=data)] for text, data in rows
+    ])
+
+async def mailing_counts(bot_id: int):
+    rows = await db_fetch(
+        "SELECT COALESCE(SUM(can_message = 1), 0), COUNT(*) FROM subscribers WHERE bot_id = ?", (bot_id,)
+    )
+    return rows[0]
+
 @panel.callback_query(F.data.startswith("mailing:"))
-async def mail_now_start(callback: types.CallbackQuery, state: FSMContext):
-    await ask_for_bot(
-        callback, state, SettingsStates.waiting_mailing_text,
-        "Отправь текст рассылки подписчикам этого бота (или /start для отмены):"
+async def mailing_start(callback: types.CallbackQuery, state: FSMContext):
+    bot_id = callback_bot_id(callback)
+    await state.set_state(SettingsStates.waiting_mailing_text)
+    await state.update_data(bot_id=bot_id)
+    ready, total = await mailing_counts(bot_id)
+    planned = (await db_fetch("SELECT COUNT(*) FROM mailings WHERE bot_id = ?", (bot_id,)))[0][0]
+    name = (await bot_names()).get(bot_id, "Бот удалён")
+    await callback.message.answer(
+        f"{name}\nМожно отправить: {ready} чел. (всего подавали заявку: {total})\n\n"
+        "Отправь текст или одно вложение (фото, видео, файл, голосовое) с подписью.",
+        reply_markup=buttons((f"🗓 Запланированные: {planned}", f"mail_list:{bot_id}"), ("✖️ Отмена", "mail_cancel:0"))
     )
-    await state.update_data(by_id=False)
+    await callback.answer()
 
-@panel.callback_query(F.data.startswith("mail_ids:"))
-async def mail_ids_start(callback: types.CallbackQuery, state: FSMContext):
-    """Рассылка по ID всех, кто подавал заявку, даже если они не нажали кнопку."""
-    count = (await db_fetch(
-        "SELECT COUNT(*) FROM subscribers WHERE bot_id = ?", (callback_bot_id(callback),)
-    ))[0][0]
-    await ask_for_bot(
-        callback, state, SettingsStates.waiting_mailing_text,
-        f"Сохранено ID подавших заявку: {count}. Отправь текст рассылки (или /start для отмены).\n"
-        "Telegram не доставит сообщение тем, кто не нажал кнопку и не писал боту."
-    )
-    await state.update_data(by_id=True)
+def message_content(message: types.Message):
+    """Сохраняет текст или вложение так, чтобы отправить позже. None — такое не поддерживается."""
+    if message.text:
+        entities = message.entities or []
+        return {"kind": "text", "text": message.text,
+                "entities": [e.model_dump(exclude_none=True, mode="json") for e in entities]}
+    for kind in MEDIA:
+        media = getattr(message, kind)
+        if media:
+            if kind == "photo":
+                media = media[-1]  # самый большой размер
+            entities = message.caption_entities or []
+            return {"kind": kind, "file_id": media.file_id, "size": media.file_size or 0,
+                    "file_name": getattr(media, "file_name", None),
+                    "text": message.caption,
+                    "entities": [e.model_dump(exclude_none=True, mode="json") for e in entities]}
+    return None
 
-@panel.message(SettingsStates.waiting_mailing_text)
-async def mail_now_send(message: types.Message, state: FSMContext):
-    data = await state.get_data()
-    bot_id = data["bot_id"]
-    await state.clear()
+async def send_content(sender: Bot, chat_id: int, content: dict, media=None):
+    entities = [MessageEntity(**e) for e in content["entities"]] or None
+    kind = content["kind"]
+    if kind == "text":
+        return await sender.send_message(chat_id, content["text"], entities=entities)
+    extra = {} if kind in NO_CAPTION else {"caption": content["text"], "caption_entities": entities}
+    return await getattr(sender, f"send_{kind}")(chat_id, media or content["file_id"], **extra)
+
+async def deliver(bot_id: int, content: dict):
+    """Отправляет всем, кому этот бот может писать. Возвращает текст отчёта."""
     sender = get_bot(bot_id)
     if sender is None:
-        await message.answer("Этот бот сейчас не работает")
-        return
+        return "Рассылка не отправлена: этот бот сейчас не работает"
+    media = None
+    if content["kind"] != "text" and sender is not bot:
+        # file_id действует только у бота, получившего файл: другому боту загружаем заново
+        try:
+            data = (await bot.download(content["file_id"])).read()
+        except Exception as e:
+            logging.error(f"Не удалось скачать вложение: {type(e).__name__}")
+            return "Рассылка не отправлена: не удалось скачать вложение"
+        media = BufferedInputFile(data, filename=content["file_name"] or content["kind"] + {
+            "photo": ".jpg", "video": ".mp4", "video_note": ".mp4", "animation": ".mp4",
+            "voice": ".ogg", "audio": ".mp3", "sticker": ".webp",
+        }.get(content["kind"], ""))
     sent = failed = 0
     for (user_id,) in await db_fetch(
-        "SELECT user_id FROM subscribers WHERE bot_id = ? AND (can_message = 1 OR ?)",
-        (bot_id, data.get("by_id", False))
+        "SELECT user_id FROM subscribers WHERE bot_id = ? AND can_message = 1", (bot_id,)
     ):
         try:
-            await sender.send_message(user_id, message.text or "")
+            try:
+                result = await send_content(sender, user_id, content, media)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after)
+                result = await send_content(sender, user_id, content, media)
             sent += 1
-        except Exception:
+            if isinstance(media, BufferedInputFile):
+                # Файл загружен один раз, дальше шлём по его file_id
+                uploaded = getattr(result, content["kind"], None)
+                if uploaded:
+                    media = (uploaded[-1] if content["kind"] == "photo" else uploaded).file_id
+        except TelegramForbiddenError:
+            # Заблокировал бота или так и не написал ему: больше не считаем получателем
+            await db_execute(
+                "UPDATE subscribers SET can_message = 0 WHERE bot_id = ? AND user_id = ?", (bot_id, user_id)
+            )
+            failed += 1
+        except Exception as e:
+            logging.warning(f"Рассылка: не доставлено {user_id}: {type(e).__name__}")
             failed += 1
         await asyncio.sleep(0.05)
-    await message.answer(f"Готово\nОтправлено: {sent}\nНе доставлено: {failed}")
+    return f"Готово\nОтправлено: {sent}\nНе доставлено: {failed}"
+
+@panel.message(SettingsStates.waiting_mailing_text)
+async def mailing_preview(message: types.Message, state: FSMContext):
+    bot_id = (await state.get_data())["bot_id"]
+    content = None if message.media_group_id else message_content(message)
+    if content is None:
+        await message.answer("Отправь текст или одно вложение (не альбом), или /start для отмены")
+        return
+    if bot_id != bot.id and content.get("size", 0) > 20 * 1024 * 1024:
+        await message.answer("Файл больше 20 МБ: дополнительный бот не сможет его отправить")
+        return
+    await state.clear()
+    draft_id = secrets.token_hex(4)
+    drafts[draft_id] = (bot_id, content)
+    ready, _ = await mailing_counts(bot_id)
+    await send_content(bot, message.chat.id, content)  # так это увидят получатели
+    await message.answer(
+        f"Отправить это сообщение? Получателей: {ready}",
+        reply_markup=buttons(
+            ("✅ Отправить сейчас", f"mail_send:{draft_id}"),
+            ("⏰ Запланировать", f"mail_plan:{draft_id}"),
+            ("✖️ Отмена", f"mail_cancel:{draft_id}"),
+        )
+    )
+
+def callback_value(callback: types.CallbackQuery) -> str:
+    return callback.data.split(":")[1]
+
+@panel.callback_query(F.data.startswith("mail_cancel:"))
+async def mailing_cancel(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    drafts.pop(callback_value(callback), None)
+    await callback.message.edit_text("Рассылка отменена")
+    await callback.answer()
+
+@panel.callback_query(F.data.startswith("mail_send:"))
+async def mailing_send(callback: types.CallbackQuery):
+    draft = drafts.pop(callback_value(callback), None)  # второе нажатие уже ничего не отправит
+    if draft is None:
+        await callback.answer("Черновик устарел, создай рассылку заново", show_alert=True)
+        return
+    await callback.answer()
+    await callback.message.edit_text("Отправляю...")
+    await callback.message.answer(await deliver(*draft))
+
+def parse_time(text: str, now: datetime):
+    """«18:30», «31.12 18:30» или «31.12.2026 18:30». None — не разобрали или время прошло."""
+    text = " ".join((text or "").split())
+    try:
+        if len(text) <= 5:
+            clock = datetime.strptime(text, "%H:%M")
+            when = now.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+            return when if when > now else when + timedelta(days=1)
+        if len(text.split()[0]) > 5:
+            when = datetime.strptime(text, "%d.%m.%Y %H:%M").replace(tzinfo=TZ)
+            return when if when > now else None
+        for year in (now.year, now.year + 1):
+            when = datetime.strptime(f"{year} {text}", "%Y %d.%m %H:%M").replace(tzinfo=TZ)
+            if when > now:
+                # Без года далеко вперёд не планируем: скорее всего это опечатка в дате
+                return when if when - now < timedelta(days=180) else None
+    except (ValueError, IndexError):
+        return None
+    return None
+
+@panel.callback_query(F.data.startswith("mail_plan:"))
+async def mailing_plan(callback: types.CallbackQuery, state: FSMContext):
+    draft_id = callback_value(callback)
+    if draft_id not in drafts:
+        await callback.answer("Черновик устарел, создай рассылку заново", show_alert=True)
+        return
+    await state.set_state(SettingsStates.waiting_mailing_time)
+    await state.update_data(draft_id=draft_id)
+    now = datetime.now(TZ)
+    await callback.message.edit_text(
+        f"Когда отправить? Сейчас {now:%d.%m.%Y %H:%M} (UTC{UTC_OFFSET:+d}).\n"
+        "Напиши 18:30, 31.12 18:30 или 31.12.2026 18:30",
+        reply_markup=buttons(("✖️ Отмена", f"mail_cancel:{draft_id}"))
+    )
+    await callback.answer()
+
+@panel.message(SettingsStates.waiting_mailing_time)
+async def mailing_time(message: types.Message, state: FSMContext):
+    draft_id = (await state.get_data())["draft_id"]
+    when = parse_time(message.text, datetime.now(TZ))
+    if when is None:
+        await message.answer("Не понял время или оно уже прошло. Пример: 31.12 18:30")
+        return
+    await state.clear()
+    await message.answer(
+        f"Запланировать на {when:%d.%m.%Y %H:%M}?",
+        reply_markup=buttons(
+            ("✅ Запланировать", f"mail_ok:{draft_id}:{int(when.timestamp())}"),
+            ("✖️ Отмена", f"mail_cancel:{draft_id}"),
+        )
+    )
+
+@panel.callback_query(F.data.startswith("mail_ok:"))
+async def mailing_confirm_plan(callback: types.CallbackQuery):
+    _, draft_id, run_at = callback.data.split(":")
+    draft = drafts.pop(draft_id, None)
+    if draft is None:
+        await callback.answer("Черновик устарел, создай рассылку заново", show_alert=True)
+        return
+    bot_id, content = draft
+    await db_execute(
+        "INSERT INTO mailings (bot_id, admin_id, run_at, content) VALUES (?, ?, ?, ?)",
+        (bot_id, callback.from_user.id, int(run_at), json.dumps(content))
+    )
+    when = datetime.fromtimestamp(int(run_at), TZ)
+    await callback.message.edit_text(f"Запланировано на {when:%d.%m.%Y %H:%M}")
+    await callback.answer()
+
+async def mailing_list_view(bot_id: int):
+    rows = []
+    for mailing_id, run_at, content in await db_fetch(
+        "SELECT id, run_at, content FROM mailings WHERE bot_id = ? ORDER BY run_at", (bot_id,)
+    ):
+        content = json.loads(content)
+        label = (content["text"] or "вложение")[:25]
+        rows.append((f"❌ {datetime.fromtimestamp(run_at, TZ):%d.%m %H:%M} {label}", f"mail_del:{bot_id}:{mailing_id}"))
+    text = "Нажми на рассылку, чтобы отменить её:" if rows else "Запланированных рассылок нет."
+    rows.append(("◀️ Назад", f"bot:{bot_id}"))
+    return text, buttons(*rows)
+
+@panel.callback_query(F.data.startswith("mail_list:"))
+async def mailing_list(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await mailing_list_view(callback_bot_id(callback))
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+@panel.callback_query(F.data.startswith("mail_del:"))
+async def mailing_delete(callback: types.CallbackQuery):
+    _, bot_id, mailing_id = callback.data.split(":")
+    await db_execute("DELETE FROM mailings WHERE id = ?", (int(mailing_id),))
+    await callback.answer("Отменено")
+    text, kb = await mailing_list_view(int(bot_id))
+    await callback.message.edit_text(text, reply_markup=kb)
+
+async def run_scheduled(bot_id: int, admin_id: int, content: dict):
+    report = await deliver(bot_id, content)
+    try:
+        await bot.send_message(admin_id, f"Запланированная рассылка\n{report}")
+    except Exception as e:
+        logging.warning(f"Не удалось отправить отчёт: {type(e).__name__}")
+
+async def send_due_mailings():
+    due = await db_fetch(
+        "SELECT id, bot_id, admin_id, content FROM mailings WHERE run_at <= ?",
+        (datetime.now(TZ).timestamp(),)
+    )
+    for mailing_id, bot_id, admin_id, content in due:
+        # Сначала удаляем: после перезапуска рассылка не уйдёт второй раз
+        await db_execute("DELETE FROM mailings WHERE id = ?", (mailing_id,))
+        task = asyncio.create_task(run_scheduled(bot_id, admin_id, json.loads(content)))
+        mailing_tasks.add(task)
+        task.add_done_callback(mailing_tasks.discard)
 
 @panel.callback_query(F.data == "back_main")
 async def back_main(callback: types.CallbackQuery, state: FSMContext):
@@ -703,6 +951,7 @@ async def main():
             await start_bot(token)
         except Exception as e:
             logging.error(f"Бот {bot_id} не запустился: {type(e).__name__}")
+    scheduler.add_job(send_due_mailings, "interval", seconds=20)
     scheduler.start()
     try:
         await dp.start_polling(bot, allowed_updates=UPDATES)
