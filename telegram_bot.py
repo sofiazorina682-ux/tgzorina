@@ -31,6 +31,7 @@ if not BOT_TOKEN:
     raise ValueError("Не задан BOT_TOKEN")
 
 HUMAN_BUTTON = "✅ Я не робот"
+THANKS_TEXT = "Спасибо; вас добавят в канал в течение минуты."
 TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 
 # ==================== БАЗА ДАННЫХ ====================
@@ -306,7 +307,7 @@ async def remember_writer(handler, message: types.Message, data: dict):
     return await handler(message, data)
 
 async def handle_human_button(message: types.Message):
-    thanks = await translate("Спасибо, вас добавят в канал через 1 минуту.!", message.from_user.language_code)
+    thanks = await translate(THANKS_TEXT, message.from_user.language_code)
     await message.answer(thanks, reply_markup=ReplyKeyboardRemove())
 
 def register_chat_handlers(dispatcher: Dispatcher):
@@ -368,7 +369,7 @@ async def cmd_start_stranger(message: types.Message, command: CommandObject):
         await message.answer("Теперь вы владелец бота.\n\nПанель управления", reply_markup=main_menu())
         return
     if await db_fetch("SELECT 1 FROM subscribers WHERE bot_id = ? AND user_id = ?", (message.bot.id, user.id)):
-        thanks = await translate("Спасибо!", user.language_code)
+        thanks = await translate(THANKS_TEXT, user.language_code)
         await message.answer(thanks, reply_markup=ReplyKeyboardRemove())
         return
     await message.answer(await translate("Этот бот только для админа.", user.language_code))
