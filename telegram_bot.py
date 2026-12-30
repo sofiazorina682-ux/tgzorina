@@ -1,11 +1,12 @@
 # Telegram Bot for Channel Auto-Accept + Mailing
-# Requirements: pip install aiogram aiosqlite apscheduler
+# Requirements: pip install -r requirements.txt
 
 import asyncio
+import html
 import logging
 import os
 from datetime import datetime
-from aiogram import Bot, Dispatcher, types, F
+from aiogram import Bot, Dispatcher, Router, types, F
 from aiogram.filters import Command
 from aiogram.types import ChatJoinRequest, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -17,23 +18,45 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 # ==================== НАСТРОЙКИ ИЗ ПЕРЕМЕННЫХ ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
+# Необязательно: остальные каналы и группы добавляются прямо в боте
+CHANNEL_ID = int(os.getenv("CHANNEL_ID") or "0")
 
-if not BOT_TOKEN or ADMIN_ID == 0 or CHANNEL_ID == 0:
-    raise ValueError("Не заданы BOT_TOKEN, ADMIN_ID или CHANNEL_ID")
+if not BOT_TOKEN or ADMIN_ID == 0:
+    raise ValueError("Не заданы BOT_TOKEN или ADMIN_ID")
 
 # ==================== БАЗА ДАННЫХ ====================
-DB_PATH = "bot_data.db"
+# На Railway база лежит на подключённом диске и не стирается при обновлениях
+DB_PATH = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "."), "bot_data.db")
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
+        # Дополнительные боты, добавленные через панель
         await db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS bots (
+                bot_id INTEGER PRIMARY KEY,
+                token TEXT NOT NULL,
+                username TEXT
+            )
+        """)
+        # Каналы и группы, где бот принимает заявки
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS chats (
+                bot_id INTEGER,
+                chat_id INTEGER,
+                title TEXT,
+                PRIMARY KEY (bot_id, chat_id)
+            )
+        """)
+        # Писать пользователю может только тот бот, который получил его заявку
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS subscribers (
+                bot_id INTEGER,
+                user_id INTEGER,
                 username TEXT,
                 full_name TEXT,
                 joined_at TEXT,
-                can_message INTEGER DEFAULT 0
+                can_message INTEGER DEFAULT 0,
+                PRIMARY KEY (bot_id, user_id)
             )
         """)
         await db.execute("""
@@ -70,58 +93,84 @@ async def set_setting(key: str, value: str):
         )
         await db.commit()
 
-async def add_user(user_id: int, username: str, full_name: str, can_message: int = 0):
+async def db_execute(query: str, params: tuple = ()):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """INSERT OR REPLACE INTO users (user_id, username, full_name, joined_at, can_message)
-               VALUES (?, ?, ?, ?, ?)""",
-            (user_id, username or "", full_name or "", datetime.now().isoformat(), can_message)
-        )
+        await db.execute(query, params)
         await db.commit()
 
-async def get_all_users(only_messageable: bool = False):
+async def db_fetch(query: str, params: tuple = ()):
     async with aiosqlite.connect(DB_PATH) as db:
-        query = "SELECT user_id FROM users WHERE can_message = 1" if only_messageable else "SELECT user_id FROM users"
-        async with db.execute(query) as cursor:
-            rows = await cursor.fetchall()
-            return [row[0] for row in rows]
+        async with db.execute(query, params) as cursor:
+            return await cursor.fetchall()
+
+async def add_user(bot_id: int, user_id: int, username: str, full_name: str, can_message: int = 0):
+    await db_execute(
+        """INSERT OR REPLACE INTO subscribers (bot_id, user_id, username, full_name, joined_at, can_message)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (bot_id, user_id, username or "", full_name or "", datetime.now().isoformat(), can_message)
+    )
+
+async def add_chat(bot_id: int, chat_id: int, title: str):
+    await db_execute(
+        "INSERT OR REPLACE INTO chats (bot_id, chat_id, title) VALUES (?, ?, ?)",
+        (bot_id, chat_id, title or str(chat_id))
+    )
+
+async def remove_chat(bot_id: int, chat_id: int):
+    await db_execute("DELETE FROM chats WHERE bot_id = ? AND chat_id = ?", (bot_id, chat_id))
 
 async def get_stats():
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT COUNT(*) FROM users") as c:
-            total = (await c.fetchone())[0]
-        async with db.execute("SELECT COUNT(*) FROM users WHERE can_message = 1") as c:
-            messageable = (await c.fetchone())[0]
-        return total, messageable
+    rows = await db_fetch(
+        "SELECT COUNT(DISTINCT user_id), COUNT(DISTINCT CASE WHEN can_message = 1 THEN user_id END) FROM subscribers"
+    )
+    return rows[0]
 
 # ==================== FSM ====================
 class SettingsStates(StatesGroup):
     waiting_welcome_text = State()
     waiting_delay = State()
     waiting_mailing_text = State()
+    waiting_bot_token = State()
+    waiting_chat = State()
 
-# ==================== БОТ ====================
-bot = Bot(token=BOT_TOKEN)
+# ==================== БОТЫ ====================
+def make_bot(token: str) -> Bot:
+    return Bot(token=token)
+
+bot = make_bot(BOT_TOKEN)  # главный бот с панелью управления
 dp = Dispatcher(storage=MemoryStorage())
+panel = Router()
+panel.message.filter(F.chat.type == "private", F.from_user.id == ADMIN_ID)
+panel.callback_query.filter(F.from_user.id == ADMIN_ID)
+strangers = Router()
 scheduler = AsyncIOScheduler()
 
-def is_admin(user_id: int) -> bool:
-    return user_id == ADMIN_ID
+UPDATES = ["message", "callback_query", "chat_join_request", "my_chat_member"]
+CHAT_UPDATES = ["chat_join_request", "my_chat_member"]
+running = {}  # bot_id -> (Bot, Dispatcher, task)
 
-@dp.chat_join_request()
-async def handle_join_request(request: ChatJoinRequest):
+def get_bot(bot_id: int):
+    if bot_id == bot.id:
+        return bot
+    return running[bot_id][0] if bot_id in running else None
+
+async def handle_join_request(request: ChatJoinRequest, bot: Bot):
+    chat_id = request.chat.id
+    if not await db_fetch("SELECT 1 FROM chats WHERE bot_id = ? AND chat_id = ?", (bot.id, chat_id)):
+        return
+
     user = request.from_user
     user_id = user.id
     user_chat_id = request.user_chat_id
 
-    await add_user(user_id, user.username, user.full_name, can_message=0)
+    await add_user(bot.id, user_id, user.username, user.full_name, can_message=0)
 
     # Приветствие
     if await get_setting("welcome_enabled") == "1":
         welcome_text = await get_setting("welcome_text")
         try:
             await bot.send_message(user_chat_id, welcome_text)
-            await add_user(user_id, user.username, user.full_name, can_message=1)
+            await add_user(bot.id, user_id, user.username, user.full_name, can_message=1)
         except Exception as e:
             logging.warning(f"Не удалось отправить приветствие {user_id}: {e}")
 
@@ -130,25 +179,200 @@ async def handle_join_request(request: ChatJoinRequest):
         delay = int(await get_setting("auto_accept_delay") or "5")
         await asyncio.sleep(delay)
         try:
-            await bot.approve_chat_join_request(CHANNEL_ID, user_id)
-            logging.info(f"Принята заявка: {user_id}")
+            await bot.approve_chat_join_request(chat_id, user_id)
+            logging.info(f"Принята заявка: {user_id} в {chat_id}")
         except Exception as e:
             logging.error(f"Ошибка принятия {user_id}: {e}")
 
-@dp.message(Command("start"))
-async def cmd_start(message: types.Message):
-    if not is_admin(message.from_user.id):
-        await message.answer("Этот бот только для админа.")
+async def handle_my_chat_member(event: types.ChatMemberUpdated, bot: Bot):
+    """Бота назначили админом или убрали из чата."""
+    if event.chat.type == "private":
         return
+    status = event.new_chat_member.status
+    if status == "administrator" and event.from_user.id == ADMIN_ID:
+        await add_chat(bot.id, event.chat.id, event.chat.title)
+    elif status in ("left", "kicked", "member"):
+        await remove_chat(bot.id, event.chat.id)
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+def register_chat_handlers(dispatcher: Dispatcher):
+    dispatcher.chat_join_request.register(handle_join_request)
+    dispatcher.my_chat_member.register(handle_my_chat_member)
+
+async def start_bot(token: str):
+    """Проверяет токен и запускает дополнительного бота."""
+    child = make_bot(token)
+    try:
+        me = await child.get_me()
+        await child.delete_webhook()
+    except Exception:
+        await child.session.close()
+        raise
+    child_dp = Dispatcher()
+    register_chat_handlers(child_dp)
+    task = asyncio.create_task(
+        child_dp.start_polling(child, allowed_updates=CHAT_UPDATES, handle_signals=False)
+    )
+    running[me.id] = (child, child_dp, task)
+    return me
+
+async def stop_bot(bot_id: int):
+    if bot_id not in running:
+        return
+    _, child_dp, task = running.pop(bot_id)
+    try:
+        await child_dp.stop_polling()
+    except RuntimeError:
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+def main_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🤖 Боты и чаты", callback_data="bots")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
         [InlineKeyboardButton(text="📨 Рассылка", callback_data="mailing")],
     ])
-    await message.answer("Панель управления", reply_markup=kb)
 
-@dp.callback_query(F.data == "settings")
+@panel.message(Command("start"))
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Панель управления", reply_markup=main_menu())
+
+@strangers.message(Command("start"), F.chat.type == "private")
+async def cmd_start_stranger(message: types.Message):
+    await message.answer("Этот бот только для админа.")
+
+# ==================== БОТЫ И ЧАТЫ ====================
+async def bot_names() -> dict:
+    names = {bot.id: f"@{(await bot.me()).username} (главный)"}
+    for bot_id, username in await db_fetch("SELECT bot_id, username FROM bots"):
+        names[bot_id] = f"@{username}" + ("" if bot_id in running else " ⚠️ не работает")
+    return names
+
+async def bots_view():
+    rows = [
+        [InlineKeyboardButton(text=name, callback_data=f"bot:{bot_id}")]
+        for bot_id, name in (await bot_names()).items()
+    ]
+    rows.append([InlineKeyboardButton(text="➕ Добавить бота", callback_data="add_bot")])
+    rows.append([InlineKeyboardButton(text="◀️ Назад", callback_data="back_main")])
+    return "Выбери бота, чтобы управлять его каналами и группами:", InlineKeyboardMarkup(inline_keyboard=rows)
+
+async def bot_view(bot_id: int):
+    chats = await db_fetch("SELECT chat_id, title FROM chats WHERE bot_id = ? ORDER BY title", (bot_id,))
+    name = (await bot_names()).get(bot_id, "Бот удалён")
+    text = f"{name}\n\n" + (
+        "Каналы и группы (нажми, чтобы убрать):" if chats else "Каналов и групп пока нет."
+    )
+    rows = [
+        [InlineKeyboardButton(text=f"❌ {title}", callback_data=f"del_chat:{bot_id}:{chat_id}")]
+        for chat_id, title in chats
+    ]
+    rows.append([InlineKeyboardButton(text="➕ Добавить канал или группу", callback_data=f"add_chat:{bot_id}")])
+    if bot_id != bot.id:
+        rows.append([InlineKeyboardButton(text="🗑 Удалить бота", callback_data=f"del_bot:{bot_id}")])
+    rows.append([InlineKeyboardButton(text="◀️ Назад", callback_data="bots")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+@panel.callback_query(F.data == "bots")
+async def show_bots(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await bots_view()
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+@panel.callback_query(F.data.startswith("bot:"))
+async def show_bot(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await bot_view(int(callback.data.split(":")[1]))
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+@panel.callback_query(F.data == "add_bot")
+async def add_bot_start(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.answer("Отправь токен бота из @BotFather. Сообщение с токеном я сразу удалю.")
+    await state.set_state(SettingsStates.waiting_bot_token)
+    await callback.answer()
+
+@panel.message(SettingsStates.waiting_bot_token)
+async def add_bot_finish(message: types.Message, state: FSMContext):
+    token = (message.text or "").strip()
+    await state.clear()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    bot_id = token.split(":")[0]
+    if bot_id.isdigit() and (int(bot_id) == bot.id or int(bot_id) in running):
+        await message.answer("Этот бот уже добавлен")
+        return
+    try:
+        me = await start_bot(token)
+    except Exception as e:
+        logging.warning(f"Не удалось добавить бота: {type(e).__name__}")
+        await message.answer("Не получилось: проверь токен и попробуй ещё раз")
+        return
+    await db_execute(
+        "INSERT OR REPLACE INTO bots (bot_id, token, username) VALUES (?, ?, ?)",
+        (me.id, token, me.username)
+    )
+    text, kb = await bot_view(me.id)
+    await message.answer(f"Бот добавлен: {text}", reply_markup=kb)
+
+@panel.callback_query(F.data.startswith("del_bot:"))
+async def del_bot(callback: types.CallbackQuery):
+    bot_id = int(callback.data.split(":")[1])
+    await stop_bot(bot_id)
+    for table in ("bots", "chats", "subscribers"):
+        await db_execute(f"DELETE FROM {table} WHERE bot_id = ?", (bot_id,))
+    await callback.answer("Бот удалён")
+    text, kb = await bots_view()
+    await callback.message.edit_text(text, reply_markup=kb)
+
+@panel.callback_query(F.data.startswith("add_chat:"))
+async def add_chat_start(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(SettingsStates.waiting_chat)
+    await state.update_data(bot_id=int(callback.data.split(":")[1]))
+    await callback.message.answer(
+        "Сначала сделай этого бота админом с правом добавлять участников.\n"
+        "Потом перешли сюда пост из канала или отправь @username либо ID (начинается с -100)."
+    )
+    await callback.answer()
+
+@panel.message(SettingsStates.waiting_chat)
+async def add_chat_finish(message: types.Message, state: FSMContext):
+    bot_id = (await state.get_data())["bot_id"]
+    target = get_bot(bot_id)
+    if target is None:
+        await state.clear()
+        await message.answer("Этот бот сейчас не работает")
+        return
+    origin = getattr(message.forward_origin, "chat", None)
+    ref = origin.id if origin else (message.text or "").strip().replace("https://t.me/", "@")
+    try:
+        chat = await target.get_chat(ref)
+        member = await target.get_chat_member(chat.id, target.id)
+    except Exception:
+        await message.answer("Бот не видит этот чат. Добавь его туда админом и отправь ещё раз, или нажми /start для отмены")
+        return
+    if chat.type == "private" or member.status != "administrator" or not member.can_invite_users:
+        await message.answer("Боту нужны права админа с разрешением добавлять участников. Исправь и отправь ещё раз")
+        return
+    await add_chat(bot_id, chat.id, chat.title)
+    await state.clear()
+    text, kb = await bot_view(bot_id)
+    await message.answer(f"Добавлено: {chat.title}\n\n{text}", reply_markup=kb)
+
+@panel.callback_query(F.data.startswith("del_chat:"))
+async def del_chat(callback: types.CallbackQuery):
+    _, bot_id, chat_id = callback.data.split(":")
+    await remove_chat(int(bot_id), int(chat_id))
+    await callback.answer("Убрано")
+    text, kb = await bot_view(int(bot_id))
+    await callback.message.edit_text(text, reply_markup=kb)
+
+# ==================== НАСТРОЙКИ, СТАТИСТИКА, РАССЫЛКА ====================
+@panel.callback_query(F.data == "settings")
 async def show_settings(callback: types.CallbackQuery):
     auto = await get_setting("auto_accept")
     delay = await get_setting("auto_accept_delay")
@@ -160,7 +384,7 @@ async def show_settings(callback: types.CallbackQuery):
         f"Автоприём: {'✅' if auto == '1' else '❌'}\n"
         f"Задержка: {delay} сек\n"
         f"Приветствие: {'✅' if welcome == '1' else '❌'}\n"
-        f"Текст: <i>{welcome_text}...</i>"
+        f"Текст: <i>{html.escape(welcome_text)}...</i>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Автоприём", callback_data="toggle_auto")],
@@ -171,27 +395,27 @@ async def show_settings(callback: types.CallbackQuery):
     ])
     await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
-@dp.callback_query(F.data == "toggle_auto")
+@panel.callback_query(F.data == "toggle_auto")
 async def toggle_auto(callback: types.CallbackQuery):
     current = await get_setting("auto_accept")
     await set_setting("auto_accept", "0" if current == "1" else "1")
     await callback.answer("Готово")
     await show_settings(callback)
 
-@dp.callback_query(F.data == "toggle_welcome")
+@panel.callback_query(F.data == "toggle_welcome")
 async def toggle_welcome(callback: types.CallbackQuery):
     current = await get_setting("welcome_enabled")
     await set_setting("welcome_enabled", "0" if current == "1" else "1")
     await callback.answer("Готово")
     await show_settings(callback)
 
-@dp.callback_query(F.data == "set_delay")
+@panel.callback_query(F.data == "set_delay")
 async def set_delay_start(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("Введи задержку в секундах:")
     await state.set_state(SettingsStates.waiting_delay)
     await callback.answer()
 
-@dp.message(SettingsStates.waiting_delay)
+@panel.message(SettingsStates.waiting_delay)
 async def set_delay_finish(message: types.Message, state: FSMContext):
     if message.text and message.text.isdigit():
         await set_setting("auto_accept_delay", message.text)
@@ -200,26 +424,29 @@ async def set_delay_finish(message: types.Message, state: FSMContext):
         await message.answer("Нужно число")
     await state.clear()
 
-@dp.callback_query(F.data == "set_welcome")
+@panel.callback_query(F.data == "set_welcome")
 async def set_welcome_start(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("Отправь новый текст приветствия:")
     await state.set_state(SettingsStates.waiting_welcome_text)
     await callback.answer()
 
-@dp.message(SettingsStates.waiting_welcome_text)
+@panel.message(SettingsStates.waiting_welcome_text)
 async def set_welcome_finish(message: types.Message, state: FSMContext):
     await set_setting("welcome_text", message.text or "")
     await message.answer("Текст обновлён")
     await state.clear()
 
-@dp.callback_query(F.data == "stats")
+@panel.callback_query(F.data == "stats")
 async def show_stats(callback: types.CallbackQuery):
     total, messageable = await get_stats()
-    text = f"<b>Статистика</b>\n\nВсего: {total}\nМожно писать: {messageable}"
+    text = f"<b>Статистика</b>\n\nВсего: {total}\nМожно писать: {messageable}\n"
+    counts = dict(await db_fetch("SELECT bot_id, COUNT(*) FROM subscribers GROUP BY bot_id"))
+    for bot_id, name in (await bot_names()).items():
+        text += f"\n{html.escape(name)}: {counts.get(bot_id, 0)}"
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="◀️ Назад", callback_data="back_main")]])
     await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
-@dp.callback_query(F.data == "mailing")
+@panel.callback_query(F.data == "mailing")
 async def mailing_menu(callback: types.CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📨 Отправить сейчас", callback_data="mail_now")],
@@ -227,40 +454,63 @@ async def mailing_menu(callback: types.CallbackQuery):
     ])
     await callback.message.edit_text("Рассылка", reply_markup=kb)
 
-@dp.callback_query(F.data == "mail_now")
+@panel.callback_query(F.data == "mail_now")
 async def mail_now_start(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("Отправь текст рассылки:")
     await state.set_state(SettingsStates.waiting_mailing_text)
     await callback.answer()
 
-@dp.message(SettingsStates.waiting_mailing_text)
+@panel.message(SettingsStates.waiting_mailing_text)
 async def mail_now_send(message: types.Message, state: FSMContext):
-    users = await get_all_users(only_messageable=True)
-    sent = failed = 0
-    for uid in users:
-        try:
-            await bot.send_message(uid, message.text or "")
-            sent += 1
-            await asyncio.sleep(0.05)
-        except Exception:
-            failed += 1
-    await message.answer(f"Готово\nОтправлено: {sent}\nОшибок: {failed}")
     await state.clear()
+    targets = {}  # user_id -> боты, через которых ему можно писать
+    for user_id, bot_id in await db_fetch("SELECT user_id, bot_id FROM subscribers WHERE can_message = 1"):
+        targets.setdefault(user_id, []).append(bot_id)
+    sent = failed = 0
+    for user_id, bot_ids in targets.items():
+        # Каждый получает одно сообщение, даже если он есть у нескольких ботов
+        for bot_id in bot_ids:
+            sender = get_bot(bot_id)
+            if sender is None:
+                continue
+            try:
+                await sender.send_message(user_id, message.text or "")
+                sent += 1
+                break
+            except Exception:
+                pass
+        else:
+            failed += 1
+        await asyncio.sleep(0.05)
+    await message.answer(f"Готово\nОтправлено: {sent}\nОшибок: {failed}")
 
-@dp.callback_query(F.data == "back_main")
-async def back_main(callback: types.CallbackQuery):
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
-        [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
-        [InlineKeyboardButton(text="📨 Рассылка", callback_data="mailing")],
-    ])
-    await callback.message.edit_text("Панель управления", reply_markup=kb)
+@panel.callback_query(F.data == "back_main")
+async def back_main(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("Панель управления", reply_markup=main_menu())
+
+register_chat_handlers(dp)
+dp.include_router(panel)
+dp.include_router(strangers)  # после панели, чтобы не перехватывать /start админа
 
 async def main():
     logging.basicConfig(level=logging.INFO)
     await init_db()
+    # Канал из переменной CHANNEL_ID подключается один раз
+    if CHANNEL_ID and await get_setting("env_channel_added") != "1":
+        await add_chat(bot.id, CHANNEL_ID, str(CHANNEL_ID))
+        await set_setting("env_channel_added", "1")
+    for bot_id, token in await db_fetch("SELECT bot_id, token FROM bots"):
+        try:
+            await start_bot(token)
+        except Exception as e:
+            logging.error(f"Бот {bot_id} не запустился: {type(e).__name__}")
     scheduler.start()
-    await dp.start_polling(bot, allowed_updates=["message", "callback_query", "chat_join_request"])
+    try:
+        await dp.start_polling(bot, allowed_updates=UPDATES)
+    finally:
+        for bot_id in list(running):
+            await stop_bot(bot_id)
 
 if __name__ == "__main__":
     asyncio.run(main())
