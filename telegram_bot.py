@@ -10,7 +10,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from aiogram import Bot, Dispatcher, Router, types, F
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
-from aiogram.filters import Command, CommandObject
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.types import (
     ChatJoinRequest, InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, BufferedInputFile, MessageEntity,
@@ -105,11 +105,17 @@ async def init_db():
         async with db.execute("PRAGMA table_info(subscribers)") as cursor:
             if "lang" not in [column[1] for column in await cursor.fetchall()]:
                 await db.execute("ALTER TABLE subscribers ADD COLUMN lang TEXT")
+        # Тексты кнопки, уже отправленные людям: старая кнопка должна отвечать и после изменения
+        await db.execute(
+            "CREATE TABLE IF NOT EXISTS sent_buttons (bot_id INTEGER, text TEXT, PRIMARY KEY (bot_id, text))"
+        )
         defaults = [
             ("auto_accept", "1"),
             ("auto_accept_delay", "5"),
             ("welcome_enabled", "1"),
             ("welcome_text", "Привет! Добро пожаловать в канал ❤️"),
+            ("button_text", HUMAN_BUTTON),
+            ("thanks_text", THANKS_TEXT),
             ("mailing_enabled", "1"),
         ]
         for key, value in defaults:
@@ -209,21 +215,36 @@ async def translate(text: str, language_code: str) -> str:
     await db_execute("INSERT OR REPLACE INTO translations VALUES (?, ?, ?)", (lang, text, result))
     return result
 
-async def human_button(language_code: str) -> str:
-    return "✅ " + await translate(HUMAN_BUTTON.removeprefix("✅ "), language_code)
+async def human_button(bot_id: int, language_code: str) -> str:
+    """Кнопка на языке подписчика. Галочку в начале не переводим, чтобы она не потерялась."""
+    text = await get_setting("button_text", bot_id)
+    mark = "✅ " if text.startswith("✅ ") else ""
+    button = mark + await translate(text.removeprefix(mark), language_code)
+    await db_execute("INSERT OR IGNORE INTO sent_buttons VALUES (?, ?)", (bot_id, button))
+    return button
 
-async def is_human_button(message: types.Message) -> bool:
+async def is_human_button(message: types.Message, bot: Bot) -> bool:
     text = message.text or ""
-    if text == HUMAN_BUTTON:
+    if not text:
+        return False
+    if text == HUMAN_BUTTON or await db_fetch(
+        "SELECT 1 FROM sent_buttons WHERE bot_id = ? AND text = ?", (bot.id, text)
+    ):
         return True
+    # Кнопки, отправленные до появления таблицы sent_buttons
     return text.startswith("✅ ") and bool(await db_fetch(
         "SELECT 1 FROM translations WHERE source = ? AND translated = ?",
         (HUMAN_BUTTON.removeprefix("✅ "), text.removeprefix("✅ "))
     ))
 
+async def thanks_text(bot_id: int, language_code: str) -> str:
+    return await translate(await get_setting("thanks_text", bot_id), language_code)
+
 # ==================== FSM ====================
 class SettingsStates(StatesGroup):
     waiting_welcome_text = State()
+    waiting_button_text = State()
+    waiting_thanks_text = State()
     waiting_delay = State()
     waiting_mailing_text = State()
     waiting_mailing_time = State()
@@ -290,7 +311,7 @@ async def handle_join_request(request: ChatJoinRequest, bot: Bot):
         try:
             # Пока человек сам не напишет боту, Telegram не даст слать ему рассылки
             welcome_text = await translate(welcome_text, user.language_code)
-            button = await human_button(user.language_code)
+            button = await human_button(bot.id, user.language_code)
             await bot.send_message(user_chat_id, welcome_text, reply_markup=ReplyKeyboardMarkup(
                 keyboard=[[KeyboardButton(text=button)]],
                 resize_keyboard=True,
@@ -329,12 +350,15 @@ async def remember_writer(handler, message: types.Message, data: dict):
     return await handler(message, data)
 
 async def handle_human_button(message: types.Message):
-    thanks = await translate(THANKS_TEXT, message.from_user.language_code)
+    thanks = await thanks_text(message.bot.id, message.from_user.language_code)
     await message.answer(thanks, reply_markup=ReplyKeyboardRemove())
 
 def register_chat_handlers(dispatcher: Dispatcher):
     dispatcher.message.outer_middleware(remember_writer)
-    dispatcher.message.register(handle_human_button, F.chat.type == "private", is_human_button)
+    dispatcher.message.register(
+        # StateFilter: пока админ вводит новый текст, это не нажатие кнопки
+        handle_human_button, StateFilter(None), F.chat.type == "private", is_human_button
+    )
     dispatcher.chat_join_request.register(handle_join_request)
     dispatcher.my_chat_member.register(handle_my_chat_member)
 
@@ -391,7 +415,7 @@ async def cmd_start_stranger(message: types.Message, command: CommandObject):
         await message.answer("Теперь вы владелец бота.\n\nПанель управления", reply_markup=main_menu())
         return
     if await db_fetch("SELECT 1 FROM subscribers WHERE bot_id = ? AND user_id = ?", (message.bot.id, user.id)):
-        thanks = await translate(THANKS_TEXT, user.language_code)
+        thanks = await thanks_text(message.bot.id, user.language_code)
         await message.answer(thanks, reply_markup=ReplyKeyboardRemove())
         return
     await message.answer(await translate("Этот бот только для админа.", user.language_code))
@@ -571,6 +595,9 @@ async def del_chat(callback: types.CallbackQuery):
 def callback_bot_id(callback: types.CallbackQuery) -> int:
     return int(callback.data.split(":")[1])
 
+def short(text: str) -> str:
+    return html.escape(text[:80]) + ("..." if len(text) > 80 else "")
+
 async def settings_view(bot_id: int):
     auto = await get_setting("auto_accept", bot_id)
     delay = await get_setting("auto_accept_delay", bot_id)
@@ -583,13 +610,17 @@ async def settings_view(bot_id: int):
         f"Автоприём: {'✅' if auto == '1' else '❌'}\n"
         f"Задержка: {delay} сек\n"
         f"Приветствие: {'✅' if welcome == '1' else '❌'}\n"
-        f"Текст: <i>{html.escape(welcome_text[:80])}{'...' if len(welcome_text) > 80 else ''}</i>"
+        f"Текст: <i>{short(welcome_text)}</i>\n"
+        f"Кнопка: <i>{short(await get_setting('button_text', bot_id))}</i>\n"
+        f"После кнопки: <i>{short(await get_setting('thanks_text', bot_id))}</i>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Автоприём", callback_data=f"toggle_auto:{bot_id}")],
         [InlineKeyboardButton(text="⏱ Задержка", callback_data=f"set_delay:{bot_id}")],
         [InlineKeyboardButton(text="💬 Приветствие", callback_data=f"toggle_welcome:{bot_id}")],
         [InlineKeyboardButton(text="✏️ Текст приветствия", callback_data=f"set_welcome:{bot_id}")],
+        [InlineKeyboardButton(text="🔘 Текст кнопки", callback_data=f"set_button:{bot_id}")],
+        [InlineKeyboardButton(text="💌 Ответ после кнопки", callback_data=f"set_thanks:{bot_id}")],
         [InlineKeyboardButton(text="◀️ Назад", callback_data=f"bot:{bot_id}")],
     ])
     return text, kb
@@ -649,6 +680,35 @@ async def set_welcome_finish(message: types.Message, state: FSMContext):
     await set_setting(f"{bot_id}:welcome_text", message.text or "")
     await message.answer("Текст обновлён")
     await state.clear()
+
+async def save_text(message: types.Message, state: FSMContext, key: str, limit: int):
+    text = (message.text or "").strip()
+    if not text or text.startswith("/") or len(text) > limit:
+        if text == "/start":
+            await cmd_start(message, state)
+        else:
+            await message.answer(f"Нужен обычный текст до {limit} символов, или /start для отмены")
+        return
+    bot_id = (await state.get_data())["bot_id"]
+    await set_setting(f"{bot_id}:{key}", text)
+    await state.clear()
+    await message.answer("Текст обновлён")
+
+@panel.callback_query(F.data.startswith("set_button:"))
+async def set_button_start(callback: types.CallbackQuery, state: FSMContext):
+    await ask_for_bot(callback, state, SettingsStates.waiting_button_text, "Отправь новый текст кнопки:")
+
+@panel.message(SettingsStates.waiting_button_text)
+async def set_button_finish(message: types.Message, state: FSMContext):
+    await save_text(message, state, "button_text", 64)
+
+@panel.callback_query(F.data.startswith("set_thanks:"))
+async def set_thanks_start(callback: types.CallbackQuery, state: FSMContext):
+    await ask_for_bot(callback, state, SettingsStates.waiting_thanks_text, "Отправь текст, который придёт после кнопки:")
+
+@panel.message(SettingsStates.waiting_thanks_text)
+async def set_thanks_finish(message: types.Message, state: FSMContext):
+    await save_text(message, state, "thanks_text", 2000)
 
 @panel.callback_query(F.data == "stats")
 async def show_stats(callback: types.CallbackQuery):
