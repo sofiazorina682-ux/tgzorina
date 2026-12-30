@@ -306,7 +306,7 @@ async def remember_writer(handler, message: types.Message, data: dict):
     return await handler(message, data)
 
 async def handle_human_button(message: types.Message):
-    thanks = await translate("Спасибо!", message.from_user.language_code)
+    thanks = await translate("Спасибо, вас добавят в канал через 1 минуту.!", message.from_user.language_code)
     await message.answer(thanks, reply_markup=ReplyKeyboardRemove())
 
 def register_chat_handlers(dispatcher: Dispatcher):
