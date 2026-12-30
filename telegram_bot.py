@@ -16,6 +16,7 @@ from aiogram.types import (
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+import aiohttp
 import aiosqlite
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -30,6 +31,7 @@ if not BOT_TOKEN:
     raise ValueError("Не задан BOT_TOKEN")
 
 HUMAN_BUTTON = "✅ Я не робот"
+TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 
 # ==================== БАЗА ДАННЫХ ====================
 # На Railway база лежит на подключённом диске и не стирается при обновлениях
@@ -72,6 +74,15 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
+            )
+        """)
+        # Готовые переводы, чтобы не запрашивать один и тот же текст дважды
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS translations (
+                lang TEXT,
+                source TEXT,
+                translated TEXT,
+                PRIMARY KEY (lang, source)
             )
         """)
         defaults = [
@@ -143,6 +154,52 @@ async def get_stats():
     )
     return rows[0]
 
+# ==================== ПЕРЕВОД ====================
+def google_lang(code: str):
+    """Язык из Telegram (ru, pt-br, zh-hant) в код Google Переводчика."""
+    if not code:
+        return None
+    code = code.lower()
+    if code.startswith("zh"):
+        return "zh-TW" if code.endswith(("hant", "tw", "hk")) else "zh-CN"
+    base = code.split("-")[0]
+    return "no" if base == "nb" else base
+
+async def translate(text: str, language_code: str) -> str:
+    """Переводит на язык пользователя. Если не вышло, возвращает исходный текст."""
+    lang = google_lang(language_code)
+    if not lang or not text:
+        return text
+    rows = await db_fetch("SELECT translated FROM translations WHERE lang = ? AND source = ?", (lang, text))
+    if rows:
+        return rows[0][0]
+    try:
+        # Короткий таймаут: приветствие нельзя задерживать
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            params = {"client": "gtx", "sl": "auto", "tl": lang, "dt": "t", "q": text}
+            async with session.get(TRANSLATE_URL, params=params) as response:
+                response.raise_for_status()
+                data = await response.json(content_type=None)
+        # Если текст уже на языке пользователя, оставляем его как есть
+        result = text if data[2] == lang else "".join(part[0] for part in data[0] if part[0])
+    except Exception as e:
+        logging.warning(f"Не удалось перевести на {lang}: {type(e).__name__}")
+        return text
+    await db_execute("INSERT OR REPLACE INTO translations VALUES (?, ?, ?)", (lang, text, result))
+    return result
+
+async def human_button(language_code: str) -> str:
+    return "✅ " + await translate(HUMAN_BUTTON.removeprefix("✅ "), language_code)
+
+async def is_human_button(message: types.Message) -> bool:
+    text = message.text or ""
+    if text == HUMAN_BUTTON:
+        return True
+    return text.startswith("✅ ") and bool(await db_fetch(
+        "SELECT 1 FROM translations WHERE source = ? AND translated = ?",
+        (HUMAN_BUTTON.removeprefix("✅ "), text.removeprefix("✅ "))
+    ))
+
 # ==================== FSM ====================
 class SettingsStates(StatesGroup):
     waiting_welcome_text = State()
@@ -209,8 +266,10 @@ async def handle_join_request(request: ChatJoinRequest, bot: Bot):
         welcome_text = await get_setting("welcome_text", bot.id)
         try:
             # Пока человек сам не напишет боту, Telegram не даст слать ему рассылки
+            welcome_text = await translate(welcome_text, user.language_code)
+            button = await human_button(user.language_code)
             await bot.send_message(user_chat_id, welcome_text, reply_markup=ReplyKeyboardMarkup(
-                keyboard=[[KeyboardButton(text=HUMAN_BUTTON)]],
+                keyboard=[[KeyboardButton(text=button)]],
                 resize_keyboard=True,
                 one_time_keyboard=True,
             ))
@@ -247,11 +306,12 @@ async def remember_writer(handler, message: types.Message, data: dict):
     return await handler(message, data)
 
 async def handle_human_button(message: types.Message):
-    await message.answer("Спасибо!", reply_markup=ReplyKeyboardRemove())
+    thanks = await translate("Спасибо!", message.from_user.language_code)
+    await message.answer(thanks, reply_markup=ReplyKeyboardRemove())
 
 def register_chat_handlers(dispatcher: Dispatcher):
     dispatcher.message.outer_middleware(remember_writer)
-    dispatcher.message.register(handle_human_button, F.chat.type == "private", F.text == HUMAN_BUTTON)
+    dispatcher.message.register(handle_human_button, F.chat.type == "private", is_human_button)
     dispatcher.chat_join_request.register(handle_join_request)
     dispatcher.my_chat_member.register(handle_my_chat_member)
 
@@ -308,9 +368,10 @@ async def cmd_start_stranger(message: types.Message, command: CommandObject):
         await message.answer("Теперь вы владелец бота.\n\nПанель управления", reply_markup=main_menu())
         return
     if await db_fetch("SELECT 1 FROM subscribers WHERE bot_id = ? AND user_id = ?", (message.bot.id, user.id)):
-        await message.answer("Спасибо!", reply_markup=ReplyKeyboardRemove())
+        thanks = await translate("Спасибо!", user.language_code)
+        await message.answer(thanks, reply_markup=ReplyKeyboardRemove())
         return
-    await message.answer("Этот бот только для админа.")
+    await message.answer(await translate("Этот бот только для админа.", user.language_code))
 
 # ==================== АДМИНЫ ====================
 async def admins_view():
