@@ -17,12 +17,13 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 # ==================== НАСТРОЙКИ ИЗ ПЕРЕМЕННЫХ ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+# Необязательно: без ADMIN_ID владельцем станет первый, кто нажмёт /start
+ADMIN_ID = int(os.getenv("ADMIN_ID") or "0")
 # Необязательно: остальные каналы и группы добавляются прямо в боте
 CHANNEL_ID = int(os.getenv("CHANNEL_ID") or "0")
 
-if not BOT_TOKEN or ADMIN_ID == 0:
-    raise ValueError("Не заданы BOT_TOKEN или ADMIN_ID")
+if not BOT_TOKEN:
+    raise ValueError("Не задан BOT_TOKEN")
 
 # ==================== БАЗА ДАННЫХ ====================
 # На Railway база лежит на подключённом диске и не стирается при обновлениях
@@ -140,14 +141,31 @@ def make_bot(token: str) -> Bot:
 bot = make_bot(BOT_TOKEN)  # главный бот с панелью управления
 dp = Dispatcher(storage=MemoryStorage())
 panel = Router()
-panel.message.filter(F.chat.type == "private", F.from_user.id == ADMIN_ID)
-panel.callback_query.filter(F.from_user.id == ADMIN_ID)
+panel.message.filter(F.chat.type == "private", lambda m: is_admin(m.from_user.id))
+panel.callback_query.filter(lambda c: is_admin(c.from_user.id))
 strangers = Router()
 scheduler = AsyncIOScheduler()
 
 UPDATES = ["message", "callback_query", "chat_join_request", "my_chat_member"]
 CHAT_UPDATES = ["chat_join_request", "my_chat_member"]
 running = {}  # bot_id -> (Bot, Dispatcher, task)
+
+def is_admin(user_id: int) -> bool:
+    return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+async def load_admin():
+    global ADMIN_ID
+    if not ADMIN_ID:
+        ADMIN_ID = int(await get_setting("admin_id") or "0")
+
+async def claim_admin(user_id: int) -> bool:
+    """Закрепляет владельца за первым, кто написал /start главному боту."""
+    global ADMIN_ID
+    if ADMIN_ID:
+        return False
+    await db_execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('admin_id', ?)", (str(user_id),))
+    await load_admin()
+    return is_admin(user_id)
 
 def get_bot(bot_id: int):
     if bot_id == bot.id:
@@ -189,7 +207,7 @@ async def handle_my_chat_member(event: types.ChatMemberUpdated, bot: Bot):
     if event.chat.type == "private":
         return
     status = event.new_chat_member.status
-    if status == "administrator" and event.from_user.id == ADMIN_ID:
+    if status == "administrator" and is_admin(event.from_user.id):
         await add_chat(bot.id, event.chat.id, event.chat.title)
     elif status in ("left", "kicked", "member"):
         await remove_chat(bot.id, event.chat.id)
@@ -240,6 +258,9 @@ async def cmd_start(message: types.Message, state: FSMContext):
 
 @strangers.message(Command("start"), F.chat.type == "private")
 async def cmd_start_stranger(message: types.Message):
+    if await claim_admin(message.from_user.id):
+        await message.answer("Теперь вы владелец бота.\n\nПанель управления", reply_markup=main_menu())
+        return
     await message.answer("Этот бот только для админа.")
 
 # ==================== БОТЫ И ЧАТЫ ====================
@@ -496,6 +517,7 @@ dp.include_router(strangers)  # после панели, чтобы не пер�
 async def main():
     logging.basicConfig(level=logging.INFO)
     await init_db()
+    await load_admin()
     # Канал из переменной CHANNEL_ID подключается один раз
     if CHANNEL_ID and await get_setting("env_channel_added") != "1":
         await add_chat(bot.id, CHANNEL_ID, str(CHANNEL_ID))
